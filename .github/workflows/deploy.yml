@@ -8,6 +8,7 @@ on:
       - '.github/**'
       - 'scripts/**'
       - 'docs/**'
+      - '.local-test-evidence.json'
   workflow_dispatch:
 permissions:
   id-token: write  # Required for OIDC
@@ -21,23 +22,20 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Verify local test evidence (tests run locally, never in Actions)
+      run: |
+        c=$(jq -er 'select(.result == "pass") | .commit' .local-test-evidence.json) && git diff --quiet "$c" HEAD -- . ':!.local-test-evidence.json' ':!*.md' ':!**/*.md' || { echo "::error::no valid local test evidence for this commit: run adahandle-deployments/common/test-evidence.sh record locally and push the evidence commit"; exit 1; }
 
     - name: Setup Node
       uses: actions/setup-node@v4
       with:
-        node-version: 24
+        node-version: 26
         registry-url: https://registry.npmjs.org
 
     - name: Install
       run: npm ci
-
-    - name: Lint
-      run: npm run lint
-
-    - name: Test
-      run: |
-        npm run test
-        node --test scripts/verify-npm-publish.test.cjs
 
     - name: Build
       run: npm run build && cp package.json ./lib/package.json
