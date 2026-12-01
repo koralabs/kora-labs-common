@@ -1,7 +1,7 @@
 import { ChainProvider } from './failover/interfaces';
 import { ChainProviderConfig, normalizeNetwork } from './providerConfig';
 import { Koios } from './providers/Koios';
-import { Blockfrost } from './providers/Blockfrost';
+import { Demeter } from './providers/Blockfrost';
 
 export * from './providerConfig';
 
@@ -9,7 +9,7 @@ export * from './providerConfig';
 export const chainConfigFromEnv = (env: NodeJS.ProcessEnv = process.env): ChainProviderConfig => ({
     network: normalizeNetwork(env.NETWORK ?? 'mainnet'),
     koiosBearerToken: env.KOIOS_API_BEARER_TOKEN?.trim() || undefined,
-    blockfrostApiKey: env.BLOCKFROST_API_KEY?.trim() || undefined,
+    demeterBlockfrostApiKey: env.DEMETER_BLOCKFROST_API_KEY?.trim() || undefined,
     apiHost: env.HANDLE_API_ENDPOINT?.trim() || undefined,
     apiHeaders: buildApiHeaders(env)
 });
@@ -22,9 +22,9 @@ const buildApiHeaders = (env: NodeJS.ProcessEnv): Record<string, string> | undef
 };
 
 /**
- * Factory for the default read-failover provider set: Koios + Blockfrost, mutually redundant.
+ * Koios is always available. A configured Demeter REST port adds an independent read source.
  */
 export const buildChainProviders = (config: ChainProviderConfig): ChainProvider[] => [
     new Koios(config),
-    new Blockfrost(config)
+    ...(config.demeterBlockfrostApiKey?.trim() ? [new Demeter(config)] : [])
 ];
