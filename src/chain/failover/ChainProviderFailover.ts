@@ -23,7 +23,7 @@ export interface FailoverOptions {
 /**
  * Health-aware failover across interchangeable ChainProviders. Reads start on a healthy provider
  * (random among healthy, else random overall) and fall through to the next on error — giving mutual
- * Koios/Blockfrost redundancy from a single call site. Ported from the handle.me BFF and generalized
+ * Koios/Demeter redundancy from a single call site. Ported from the handle.me BFF and generalized
  * (no app-level constants) so every repo shares it via kora-labs-common.
  */
 export class ChainProviderFailover {
@@ -110,14 +110,13 @@ export class ChainProviderFailover {
     async getAssetUtxo(policyId: string, hex: string): Promise<ChainProviderAsset | null> {
         // Asset resolution is correctness-critical (backs handle-resolution chain fallback): a
         // provider lagging a burn returns a stale UTxO and falsely resurrects a de-indexed handle.
-        // Prefer Blockfrost (reads the latest asset tx live; Koios's tx index can lag a burn by
-        // minutes). Koios stays the failover on error.
-        return this.getResponse('getAssetUtxo', [policyId, hex], this.blockfrostIndex());
+        // Start at the Blockfrost-compatible port for the supply check; Koios remains independent.
+        return this.getResponse('getAssetUtxo', [policyId, hex], this.restIndex());
     }
 
-    /** Index of the Blockfrost provider, if configured (start provider for freshness-critical reads). */
-    private blockfrostIndex(): number | undefined {
-        const index = this.providers.findIndex((p) => (p.name ?? '').toLowerCase().includes('blockfrost'));
+    /** Start on the REST port for freshness-critical reads (including caller-supplied legacy adapters). */
+    private restIndex(): number | undefined {
+        const index = this.providers.findIndex(p => p.name === 'Demeter' || (p.name ?? '').toLowerCase().includes('blockfrost'));
         return index >= 0 ? index : undefined;
     }
 
@@ -146,8 +145,8 @@ export class ChainProviderFailover {
     }
 
     async getTxOutputConsumer(txHash: string, outputIndex: number): Promise<string | null> {
-        // Blockfrost answers from its spent-by index in one call; Koios has to scan the address's txs.
-        return this.getResponse('getTxOutputConsumer', [txHash, outputIndex], this.blockfrostIndex());
+        // Use the REST output's spent-by field if available; Koios reconstructs it from address history.
+        return this.getResponse('getTxOutputConsumer', [txHash, outputIndex], this.restIndex());
     }
 
     async getAssetOnchainMetadata(policyId: string, hex: string): Promise<Record<string, unknown> | null> {

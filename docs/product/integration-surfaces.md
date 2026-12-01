@@ -10,6 +10,7 @@
 - `APPLICATION_NAME`, `AWS_*`, `ECS_CLUSTER`: used by environment/logger metadata.
 - `IS_LOCAL`: toggles local logger behavior.
 - `KORA_USER_AGENT`, `HANDLES_API_KEY`: used by `HandlesApi` requests.
+- Server-side chain reads: `KOIOS_API_BEARER_TOKEN` authorizes indexed reads. `DEMETER_BLOCKFROST_API_KEY` enables a second read source on the matching network's Demeter REST port. An old `BLOCKFROST_API_KEY` or a Demeter UTxO RPC key is not a substitute.
 
 ## External Integrations
 - `https://api.handle.me` via `HandlesApi` host initialization.

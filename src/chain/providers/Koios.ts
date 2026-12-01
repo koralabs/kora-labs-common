@@ -4,7 +4,7 @@ import { AccountAsset, AddressInfo, ChainProtocolParameters, ChainProvider, Chai
 import { fetchProviderJson, providerNotFoundError } from '../transport/fetchProviderJson';
 import { getImageDataFromDatum } from '../datum/imageDatum';
 import { cip68OnchainMetadata, cip68ReferenceOf } from '../datum/cip68Metadata';
-import { ChainProviderConfig, defaultApiHost } from '../providerConfig';
+import { ChainProviderConfig, defaultApiHost, normalizeNetwork } from '../providerConfig';
 
 interface KoiosAsset {
     quantity: string;
@@ -77,7 +77,7 @@ export class Koios implements ChainProvider {
     constructor(private readonly config: ChainProviderConfig) {}
 
     private async fetchKoios<T>(path: string, method = 'GET', body?: string): Promise<T> {
-        const network = this.config.network.toLowerCase();
+        const network = normalizeNetwork(this.config.network);
         const host = network === 'mainnet' ? 'api' : network;
         const normalizedPath = path.startsWith('/') ? path : `/${path}`;
         const url = `https://${host}.koios.rest/api/v1${normalizedPath}`;
@@ -104,31 +104,31 @@ export class Koios implements ChainProvider {
     }
 
     async getAssets(policyId: string): Promise<{ policyId: string; hex: string }[]> {
-        const res = await this.fetchKoios(`/policy_asset_list?_asset_policy=${policyId}`);
-        if (!Array.isArray(res)) return [];
-
-        return (
-            res?.reduce((agg: { policyId: string; hex: string }[], item: { asset_name: string; total_supply: string }) => {
-                const { asset_name, total_supply } = item;
-                if (asset_name.includes(AssetNameLabel.LBL_100) || total_supply === '0') return agg;
-                agg.push({ policyId, hex: asset_name });
-                return agg;
-            }, []) ?? []
-        );
+        const assets: { policyId: string; hex: string }[] = [];
+        for (let offset = 0; ; offset += KOIOS_PAGE) {
+            const rows = await this.fetchKoios<{ asset_name: string; total_supply: string }[]>(`/policy_asset_list?_asset_policy=${policyId}&order=asset_name.asc&offset=${offset}&limit=${KOIOS_PAGE}`);
+            if (!Array.isArray(rows)) throw new Error('Invalid Koios policy_asset_list response');
+            for (const row of rows) {
+                if (!/^\d+$/.test(row.total_supply)) throw new Error('Missing Koios asset supply');
+                if (!row.asset_name.startsWith(AssetNameLabel.LBL_100) && row.total_supply !== '0') assets.push({ policyId, hex: row.asset_name });
+            }
+            if (rows.length < KOIOS_PAGE) return assets;
+        }
     }
 
     async getAssetUtxo(policyId: string, hex: string): Promise<ChainProviderAsset | null> {
-        const tx = await this.getLatestTransactionForAsset(policyId, hex);
-        if (!tx) return null;
-
-        const payload = { _tx_hashes: [tx], _metadata: true, _assets: true, _scripts: true, _bytecode: true };
-        const res = await this.fetchKoios<KoiosTx[]>(`/tx_info`, 'POST', JSON.stringify(payload));
-        const [firstTransaction] = res;
-
-        const output = firstTransaction?.outputs?.find((o) =>
-            o.asset_list.some((a) => a.policy_id === policyId && a.asset_name === hex)
+        // A historical output containing the token is not proof that it remains unspent after a transfer or burn.
+        const rows = await this.fetchKoios<(KoiosTxOutput & { is_spent: boolean })[]>(
+            '/asset_utxos?is_spent=eq.false&order=block_height.desc,tx_hash.asc,tx_index.asc&limit=1', 'POST',
+            JSON.stringify({ _asset_list: [[policyId, hex]], _extended: true })
         );
-        if (!output) return null;
+        if (!Array.isArray(rows)) throw new Error('Invalid Koios asset_utxos response');
+        if (!rows.length) return null;
+        const [output] = rows;
+        if (output.is_spent !== false || !output.address || !output.tx_hash || !Number.isInteger(output.tx_index) ||
+            !output.asset_list.some(a => a.policy_id === policyId && a.asset_name === hex && /^[1-9]\d*$/.test(a.quantity))) {
+            throw new Error('Koios returned an invalid asset UTxO');
+        }
 
         const amount: { unit: string; quantity: string }[] = output.asset_list.map((a) => ({
             unit: `${a.policy_id}${a.asset_name}`,
@@ -136,16 +136,14 @@ export class Koios implements ChainProvider {
         }));
         amount.push({ unit: 'lovelace', quantity: output.value });
 
-        const chainProviderAsset: ChainProviderAsset = {
-            address: output.address ?? output.payment_addr!.bech32,
+        return {
+            address: output.address,
             amount,
             inline_datum: output.inline_datum?.bytes ?? null,
             output_index: output.tx_index,
-            tx_hash: firstTransaction.tx_hash,
+            tx_hash: output.tx_hash,
             data_hash: output.datum_hash
         };
-
-        return { ...chainProviderAsset, tx_hash: tx };
     }
 
     async getDatumFromHash(datumHash: string): Promise<string | null> {

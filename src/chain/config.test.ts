@@ -1,7 +1,6 @@
 import { buildChainProviders, chainConfigFromEnv } from './config';
 import { defaultApiHost, normalizeNetwork } from './providerConfig';
-import { Blockfrost } from './providers/Blockfrost';
-import { buildKoiosAddressUtxoRequestBody, buildKoiosHeaders, Koios } from './providers/Koios';
+import { buildKoiosAddressUtxoRequestBody, buildKoiosHeaders } from './providers/Koios';
 
 describe('chain configuration', () => {
     it('normalizes network names and selects the public Handles API host', () => {
@@ -15,14 +14,15 @@ describe('chain configuration', () => {
         expect(chainConfigFromEnv({
             NETWORK: 'PreProd',
             KOIOS_API_BEARER_TOKEN: ' koios-token ',
-            BLOCKFROST_API_KEY: ' blockfrost-key ',
+            BLOCKFROST_API_KEY: 'obsolete-key',
+            DEMETER_BLOCKFROST_API_KEY: ' demeter-key ',
             HANDLE_API_ENDPOINT: ' https://custom.example ',
             HANDLE_ME_API_KEY: ' handles-key ',
             KORA_USER_AGENT: ' kora-test '
         })).toEqual({
             network: 'preprod',
             koiosBearerToken: 'koios-token',
-            blockfrostApiKey: 'blockfrost-key',
+            demeterBlockfrostApiKey: 'demeter-key',
             apiHost: 'https://custom.example',
             apiHeaders: { 'api-key': 'handles-key', 'User-Agent': 'kora-test' }
         });
@@ -38,18 +38,17 @@ describe('chain configuration', () => {
         })).toEqual({
             network: 'mainnet',
             koiosBearerToken: undefined,
-            blockfrostApiKey: undefined,
+            demeterBlockfrostApiKey: undefined,
             apiHost: undefined,
             apiHeaders: undefined
         });
     });
 
-    it('builds the redundant Koios and Blockfrost provider pair', () => {
-        const providers = buildChainProviders({ network: 'preview' });
-        expect(providers).toHaveLength(2);
-        expect(providers[0]).toBeInstanceOf(Koios);
-        expect(providers[1]).toBeInstanceOf(Blockfrost);
-        expect(providers.map(({ name }) => name)).toEqual(['Koios', 'Blockfrost']);
+    it('uses Koios without a Demeter port; a legacy project id is never a Demeter credential', () => {
+        const config = chainConfigFromEnv({ NETWORK: 'preview', BLOCKFROST_API_KEY: 'obsolete-key' });
+        expect(buildChainProviders(config).map(p => p.name)).toEqual(['Koios']);
+        expect(buildChainProviders({ ...config, demeterBlockfrostApiKey: 'port' }).map(p => p.name)).toEqual(['Koios', 'Demeter']);
+        expect(() => chainConfigFromEnv({ NETWORK: 'unknown' })).toThrow(/network/i);
     });
 
     it('builds Koios authorization headers and address request bodies', () => {
