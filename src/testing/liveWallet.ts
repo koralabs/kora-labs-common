@@ -267,8 +267,11 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         return hash;
     };
 
-    // CIP-8 COSE_Sign1 over the payload with the payment key (CIP-30 signData).
+    // CIP-8 COSE_Sign1 over the payload with the key controlling the requested address.
     const signData = async (addrHex: string, payloadHex: string): Promise<{ signature: string; key: string }> => {
+        const normalized = addrHex.toLowerCase();
+        const key = normalized === addressHex ? paymentKey : normalized === rewardAddressHex || normalized === Cardano.Address.fromString(enterpriseStakeAddress)!.toBytes() ? stakeKey : null;
+        if (!key) throw new Error('signData: address is not owned by this wallet');
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const cms = require('@emurgo/cardano-message-signing-nodejs');
         const protectedHeaders = cms.HeaderMap.new();
@@ -277,12 +280,12 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         const headers = cms.Headers.new(cms.ProtectedHeaderMap.new(protectedHeaders), cms.HeaderMap.new());
         const builder = cms.COSESign1Builder.new(headers, Buffer.from(payloadHex, 'hex'), false);
         const toSign = Buffer.from(builder.make_data_to_sign().to_bytes()).toString('hex');
-        const coseSign1 = builder.build(Buffer.from(paymentKey.sign(toSign as never).hex(), 'hex'));
+        const coseSign1 = builder.build(Buffer.from(key.sign(toSign as never).hex(), 'hex'));
 
         const coseKey = cms.COSEKey.new(cms.Label.from_key_type(cms.KeyType.OKP));
         coseKey.set_algorithm_id(cms.Label.from_algorithm_id(cms.AlgorithmId.EdDSA));
         coseKey.set_header(cms.Label.new_int(cms.Int.new_i32(-1)), cms.CBORValue.from_label(cms.Label.from_curve_type(cms.CurveType.Ed25519)));
-        coseKey.set_header(cms.Label.new_int(cms.Int.new_i32(-2)), cms.CBORValue.new_bytes(Buffer.from(paymentKey.toPublic().hex(), 'hex')));
+        coseKey.set_header(cms.Label.new_int(cms.Int.new_i32(-2)), cms.CBORValue.new_bytes(Buffer.from(key.toPublic().hex(), 'hex')));
         return {
             signature: Buffer.from(coseSign1.to_bytes()).toString('hex'),
             key: Buffer.from(coseKey.to_bytes()).toString('hex')
