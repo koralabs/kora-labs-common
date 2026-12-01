@@ -321,8 +321,9 @@ export class Koios implements ChainProvider {
     async getProtocolParameters(): Promise<ChainProtocolParameters> {
         // The tip's epoch, not the newest epoch_params row: rows for the next epoch can appear before it starts.
         const [tip] = await this.fetchKoios<{ epoch_no: number }[]>('/tip');
+        if (!Number.isSafeInteger(tip?.epoch_no) || tip.epoch_no < 0) throw new Error('Invalid Koios tip epoch');
         const [p] = await this.fetchKoios<any[]>(`/epoch_params?_epoch_no=${tip.epoch_no}`);
-        if (!p) throw providerNotFoundError('Koios', `Protocol parameters for epoch ${tip.epoch_no}`);
+        if (!p || p.epoch_no !== tip.epoch_no) throw new Error(`Koios did not return protocol parameters for epoch ${tip.epoch_no}`);
         return {
             epoch: p.epoch_no,
             min_fee_a: p.min_fee_a,
@@ -341,13 +342,17 @@ export class Koios implements ChainProvider {
 
     async getTxOutputConsumer(txHash: string, outputIndex: number): Promise<string | null> {
         const ref = `${txHash}#${outputIndex}`;
-        const [utxo] = await this.fetchKoios<{ address: string; block_height: number; is_spent: boolean }[]>(
+        const rows = await this.fetchKoios<{ tx_hash: string; tx_index: number; address: string; block_height: number; is_spent: boolean }[]>(
             '/utxo_info',
             'POST',
             JSON.stringify({ _utxo_refs: [ref], _extended: false })
         );
-        if (!utxo) throw providerNotFoundError('Koios', `Output ${ref}`);
-        if (!utxo.is_spent) return null;
+        if (Array.isArray(rows) && rows.length === 0) throw providerNotFoundError('Koios', `Output ${ref}`);
+        const utxo = rows?.[0];
+        if (!Array.isArray(rows) || rows.length !== 1 || utxo?.tx_hash !== txHash || utxo.tx_index !== outputIndex || typeof utxo.is_spent !== 'boolean') {
+            throw new Error(`Invalid Koios utxo_info response for ${ref}`);
+        }
+        if (utxo.is_spent === false) return null;
 
         // Koios has no spent-by index: scan the txs touching the output's address from its block on
         // (inclusive: a chained spend can land in the same block) for the one that consumes it.

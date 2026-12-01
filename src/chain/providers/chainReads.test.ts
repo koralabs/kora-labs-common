@@ -144,6 +144,15 @@ describe('getTxOutputConsumer', () => {
         await expect(koios.getTxOutputConsumer(TX, 9)).rejects.toMatchObject({ status: 404 });
     });
 
+    it('Koios: an unspent answer must identify the requested output and explicitly report its state', async () => {
+        const row = koiosRow(0);
+        for (const invalid of [{ ...row, tx_hash: CONSUMER }, { ...row, tx_index: 1 }, { ...row, is_spent: undefined }, { ...row, is_spent: null }]) {
+            handlers = [];
+            on('/utxo_info', () => ({ body: [invalid] }));
+            await expect(new Koios(cfg).getTxOutputConsumer(TX, 0)).rejects.toThrow(/utxo_info/);
+        }
+    });
+
     it('Koios: a spent output whose consumer cannot be found is an error, never "unspent"', async () => {
         on('/utxo_info', () => ({ body: [{ ...koiosRow(0), is_spent: true }] }));
         on('/address_txs', () => ({ body: [] }));
@@ -163,6 +172,10 @@ describe('getProtocolParameters', () => {
         expect(built.minFeeA).toBe(BigInt(44));
         expect(built.coinsPerUtxoByte).toBe(BigInt(4310));
         expect([...built.costModels.values()].map((m) => m.length)).toEqual([332, 332, 350]);
+        handlers = [];
+        on('/tip', () => ({ body: params.koiosTip }));
+        on('/epoch_params?_epoch_no=1431', () => ({ body: [{ ...params.koiosEpochParams[0], epoch_no: 1432 }] }));
+        await expect(new Koios(cfg).getProtocolParameters()).rejects.toThrow(/epoch/);
     });
 });
 
