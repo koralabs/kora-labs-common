@@ -90,6 +90,16 @@ describe('Utils Tests', () => {
     });
 
     describe('checkNameLabel', () => {
+        // Contract 3: asset identity survives the codec. 003 and 004 are CIP-67 labels the registry tracks; an
+        // unrecognized label that reads as NONE makes a 004 look like a plain Handle token to every consumer.
+        it.each([
+            ['LBL_003', '00003090'],
+            ['LBL_004', '000041c0']
+        ])('keeps %s as its own label, never as a plain Handle token', (key, label) => {
+            expect(AssetNameLabel[key as keyof typeof AssetNameLabel]).toEqual(label);
+            expect(checkNameLabel(`${label}${Buffer.from('burrito').toString('hex')}`)).toEqual({ assetLabel: label, name: 'burrito', isCip67: true });
+        });
+
         it('should return the correct label for asset names', () => {
             const assetName222 = `${AssetNameLabel.LBL_222}${Buffer.from('burrito').toString('hex')}`;
             expect(checkNameLabel(assetName222)).toEqual({ assetLabel: AssetNameLabel.LBL_222, name: 'burrito', isCip67: true });
