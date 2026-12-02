@@ -120,7 +120,7 @@ export class Koios implements ChainProvider {
         // A historical output containing the token is not proof that it remains unspent after a transfer or burn.
         const rows = await this.fetchKoios<(KoiosTxOutput & { is_spent: boolean })[]>(
             '/asset_utxos?is_spent=eq.false&order=block_height.desc,tx_hash.asc,tx_index.asc&limit=1', 'POST',
-            JSON.stringify({ _asset_list: [[policyId, hex]], _extended: true })
+        JSON.stringify({ _asset_list: [[policyId, hex]], _extended: true })
         );
         if (!Array.isArray(rows)) throw new Error('Invalid Koios asset_utxos response');
         if (!rows.length) return null;
