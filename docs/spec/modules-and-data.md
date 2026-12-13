@@ -55,6 +55,8 @@
 ### Live CIP-30 Emulator Behaviour
 
 The shared Blockfrost GET helper honors a stated wait on HTTP 429 even when the body is plain text. Retry-After and other waits use the same process-wide admission state as JSON responses: a wait above the normal budget is exposed as `RateLimitedError` with `retryAfterMs` on the first call, and no later call can dispatch early. Short waits still follow the shared bounded wait policy. Submission behavior is unchanged.
+
+The wallet retires pending change only after an exact applied transaction receipt and successful reconciliation of both owned address views. A confirmed spend still listed as unspent, or change not matched byte-for-byte or consumed by another locally tracked applied transaction, leaves the read inconclusive. Failed reads retain the full pending overlay and its input exclusions. Pending-state changes during a read invalidate that view. Independent reads are not an atomic chain snapshot; missing change spent outside the local overlay is not inferred to be spent.
 - Mirrors a real wallet: full paginated `getUtxos`, `getCollateral` → `null`, `signTx` returns only its own vkey witnesses (stake key only when required), and refuses non-canonical tx structure as hardware wallets / Eternl do.
 
 ### CBOR Conversion
