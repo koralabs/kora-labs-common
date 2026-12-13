@@ -4,7 +4,7 @@ import { HeaderReader, RateLimitedError, rateLimitWaitRemainingMs, recordRateLim
 // detection. Ported from the handle.me BFF (the mature implementation) into kora-labs-common so
 // every repo shares one hardened chain-access path. Uses the runtime's global `fetch` (Node 18+).
 
-export type ProviderName = 'Koios' | 'Blockfrost';
+export type ProviderName = 'Koios' | 'Demeter' | 'Blockfrost';
 
 type ProviderErrorPayload = {
     code?: string | number;
@@ -90,7 +90,11 @@ export interface ProviderRequestOptions {
     requestTimeoutMs?: number;
     /** Longest server-stated rate-limit wait to sit out in-process; longer waits throw RateLimitedError. */
     maxRateLimitWaitMs?: number;
+    /** Route an HTTP 429 with a stated wait through rate-limit handling even when its body is not JSON. */
+    honorNonJson429?: boolean;
     fetcher?: ProviderFetcher;
+    /** Observe status and headers only after provider-level success. */
+    onSuccessResponse?: (response: RateLimitResponse) => void;
 }
 
 const DEFAULT_MAX_RPS = 5;
@@ -273,15 +277,8 @@ const messageLooksRetriable = (value: string): boolean =>
     RETRIABLE_MESSAGE_SNIPPETS.some((snippet) => value.includes(snippet));
 
 export const isRetriableError = (provider: ProviderName, error: any): boolean => {
-    const status = Number(
-        error?.status ??
-            error?.statusCode ??
-            error?.status_code ??
-            error?.koiosResponse?.status ??
-            error?.koiosResponse?.status_code ??
-            error?.blockfrostResponse?.status ??
-            error?.blockfrostResponse?.status_code
-    );
+    const payload = error?.[`${provider.toLowerCase()}Response`];
+    const status = Number(error?.status ?? error?.statusCode ?? error?.status_code ?? payload?.status ?? payload?.status_code);
     if (RETRIABLE_STATUS_CODES.has(status)) return true;
 
     const message = `${error?.message ?? ''} ${error?.cause?.message ?? ''}`.toLowerCase();
@@ -292,7 +289,6 @@ export const isRetriableError = (provider: ProviderName, error: any): boolean =>
     if (['und_err_socket', 'econnreset', 'etimedout', 'eai_again'].includes(code)) return true;
     if (['und_err_socket', 'econnreset', 'etimedout', 'eai_again'].includes(causeCode)) return true;
 
-    const payload = provider === 'Koios' ? error?.koiosResponse : error?.blockfrostResponse;
     const payloadMessage = `${payload?.message ?? payload?.error ?? ''}`.toLowerCase();
     if (messageLooksRetriable(payloadMessage)) return true;
 
@@ -386,7 +382,9 @@ export const fetchProviderJson = async <T>({
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     rateLimitKey = provider,
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
-    fetcher = defaultFetch
+    honorNonJson429 = false,
+    fetcher = defaultFetch,
+    onSuccessResponse
 }: ProviderRequestOptions): Promise<T> => {
     let attempt = 0;
     let rateLimitWaits = 0;
@@ -407,7 +405,7 @@ export const fetchProviderJson = async <T>({
             const { response, statedWait } = observed;
             const { text: responseText, parsed, parseError } = observed.body;
 
-            if (parseError && responseText) {
+            if (parseError && responseText && !(honorNonJson429 && response.status === 429 && statedWait)) {
                 throw createProviderError({
                     provider,
                     status: response.status,
@@ -431,6 +429,7 @@ export const fetchProviderJson = async <T>({
                     throw error;
                 }
             } else {
+                onSuccessResponse?.(response);
                 return parsed as T;
             }
         } catch (error: any) {

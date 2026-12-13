@@ -168,33 +168,44 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         ).toCbor() as string;
     };
 
-    /** A pending tx that is now in a block leaves the overlay: chain truth takes over. */
-    const settlePending = async () => {
-        for (const txHash of [...pending.keys()]) {
-            if (await blockfrostGet(access, `/txs/${txHash}`)) pending.delete(txHash);
-        }
-    };
-
     interface OwnUtxo {
         cbor: string;
         address: string;
         lovelace: bigint;
     }
 
-    /** The wallet's own view: chain UTxOs, minus what its pending txs spent, plus their unspent change. */
+    /** Reconcile chain UTxOs and pending change before retiring any overlay entries. */
     const ownUtxos = async (): Promise<Map<string, OwnUtxo>> => {
-        await settlePending();
+        const snapshot = new Map(pending);
+        const applied = new Map<string, PendingTx>();
+        for (const [hash, item] of snapshot) {
+            const tx = await blockfrostGet<{ hash: string; valid_contract: boolean }>(access, `/txs/${hash}`);
+            if (tx === null) continue;
+            if (tx.hash !== hash || tx.valid_contract !== true) throw new Error('Pending transaction evidence does not prove application');
+            applied.set(hash, item);
+        }
+
         const chainUtxos = [...(await fetchAddressUtxos(address)), ...(await fetchAddressUtxos(enterpriseStakeAddress))];
-        const spent = new Set([...pending.values()].flatMap((p) => [...p.spends]));
         const view = new Map<string, OwnUtxo>();
         for (const u of chainUtxos) {
             const ref = `${u.tx_hash}#${u.output_index}`;
-            if (spent.has(ref)) continue;
             view.set(ref, { cbor: utxoToCborHex(u), address: u._sourceAddr ?? address, lovelace: BigInt(u.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0') });
         }
-        for (const p of pending.values()) {
-            for (const [ref, out] of p.outputs) if (!spent.has(ref)) view.set(ref, out);
+
+        const appliedSpends = new Set([...applied.values()].flatMap(p => [...p.spends]));
+        for (const ref of appliedSpends) {
+            if (view.has(ref)) throw new Error(`Wallet evidence unknown: applied pending input is still listed as unspent: ${ref}`);
         }
+        const spent = new Set([...snapshot.values()].flatMap(p => [...p.spends]));
+        for (const ref of spent) view.delete(ref);
+        for (const [hash, { outputs }] of snapshot) {
+            if (applied.has(hash)) continue;
+            for (const [ref, output] of outputs) if (!spent.has(ref)) view.set(ref, output);
+        }
+        // A concurrent read or submission may have changed the overlay during provider I/O.
+        if (pending.size !== snapshot.size || [...snapshot].some(([hash, item]) => pending.get(hash) !== item))
+            throw new Error('Wallet pending state changed during reconciliation');
+        for (const hash of applied.keys()) pending.delete(hash);
         return view;
     };
 

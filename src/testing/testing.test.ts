@@ -235,6 +235,38 @@ describe('createLiveWallet chains like a real wallet', () => {
         expect(chain.calls.filter((c) => /\/txs\/[0-9a-f]+\/utxos/.test(c))).toEqual([]);
     });
 
+    // Invariant: an applied receipt is retired only after a complete, consistent view of both owned addresses.
+    // Failure mode: retiring first, then failing or reading a stale view, loses known change and re-exposes the spent input.
+    it('keeps a pending receipt while a later read is stale or incomplete, and retires it once the view is consistent', async () => {
+        const chain = fakeChain();
+        let failSecondAddressRead = false;
+        let addressReads = 0;
+        const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+            if (failSecondAddressRead && /\/addresses\/[^/]+\/utxos\?/.test(String(input)) && ++addressReads === 2)
+                return new Response(JSON.stringify({ status_code: 400, error: 'Bad Request', message: 'boom' }), { status: 400 });
+            return chain.fetchFn(input, init);
+        }) as typeof fetch;
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn });
+        chain.set(wallet.address, utxo(A, 0, 10_000_000), utxo(B, 0, 3_000_000));
+        const t1 = (await wallet.call('submitTx', payTx([`${A}#0`], [[OTHER, 2_000_000], [wallet.address, 7_830_000]]))) as string;
+        chain.inBlock.add(t1);
+
+        // t1 is applied, but an older address view still lists its spent input: inconclusive, overlay kept.
+        await expect(wallet.call('getUtxos')).rejects.toThrow('still listed as unspent');
+        expect(wallet.pendingTxHashes()).toEqual([t1]);
+
+        // A coherent first address read followed by a failing second read: overlay kept.
+        chain.set(wallet.address, utxo(B, 0, 3_000_000), utxo(t1, 1, 7_830_000));
+        failSecondAddressRead = true;
+        await expect(wallet.call('getUtxos')).rejects.toThrow('400 Bad Request');
+        expect(wallet.pendingTxHashes()).toEqual([t1]);
+
+        // Both reads succeed and agree: the receipt retires and chain truth is the view.
+        failSecondAddressRead = false;
+        expect(refsOf((await wallet.call('getUtxos')) as string[])).toEqual([`${B}#0=3000000`, `${t1}#1=7830000`].sort());
+        expect(wallet.pendingTxHashes()).toEqual([]);
+    });
+
     it('only its own outputs join the view, and a rejected submission changes nothing', async () => {
         const chain = fakeChain();
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: chain.fetchFn });

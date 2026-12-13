@@ -1,10 +1,11 @@
+import { blake2bHex } from 'blakejs';
 import { AssetNameLabel } from '../../types';
 import { ICreatorDefaults } from '../../handles/interfaces';
 import { AccountAsset, AddressInfo, ChainProtocolParameters, ChainProvider, ChainProviderAsset, ChainProviderUtxo } from '../failover/interfaces';
-import { fetchProviderJson, providerNotFoundError } from '../transport/fetchProviderJson';
+import { fetchProviderJson, providerNotFoundError, RateLimitResponse } from '../transport/fetchProviderJson';
 import { getImageDataFromDatum } from '../datum/imageDatum';
 import { cip68OnchainMetadata, cip68ReferenceOf } from '../datum/cip68Metadata';
-import { ChainProviderConfig, defaultApiHost } from '../providerConfig';
+import { ChainProviderConfig, defaultApiHost, normalizeNetwork } from '../providerConfig';
 
 interface KoiosAsset {
     quantity: string;
@@ -77,7 +78,7 @@ export class Koios implements ChainProvider {
     constructor(private readonly config: ChainProviderConfig) {}
 
     private async fetchKoios<T>(path: string, method = 'GET', body?: string): Promise<T> {
-        const network = this.config.network.toLowerCase();
+        const network = normalizeNetwork(this.config.network);
         const host = network === 'mainnet' ? 'api' : network;
         const normalizedPath = path.startsWith('/') ? path : `/${path}`;
         const url = `https://${host}.koios.rest/api/v1${normalizedPath}`;
@@ -89,6 +90,43 @@ export class Koios implements ChainProvider {
             headers: buildKoiosHeaders(this.config.koiosBearerToken),
             body
         });
+    }
+
+    /** Collect contiguous, exactly counted pages; no partial list escapes. */
+    private async fetchCountedPages<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: string): Promise<T[]> {
+        const network = normalizeNetwork(this.config.network);
+        const host = network === 'mainnet' ? 'api' : network;
+        const result: T[] = [];
+        let offset = 0;
+        let total: number | undefined;
+        for (;;) {
+            const url = new URL(`https://${host}.koios.rest/api/v1${path}`);
+            url.searchParams.set('offset', String(offset));
+            url.searchParams.set('limit', String(KOIOS_PAGE));
+            let response: RateLimitResponse | undefined;
+            const rows = await fetchProviderJson<T[]>({
+                provider: 'Koios', url: url.toString(), method, body,
+                headers: { ...buildKoiosHeaders(this.config.koiosBearerToken), prefer: 'count=exact' },
+                onSuccessResponse: observed => { response = observed; }
+            });
+            if (!response || (response.status !== 200 && response.status !== 206) || !Array.isArray(rows)) {
+                throw new Error(`Invalid counted Koios response: ${path.split('?')[0]}`);
+            }
+            const match = response.headers?.get('content-range')?.match(/^(?:(\d+)-(\d+)|\*)\/(\d+)$/);
+            if (!match) throw new Error('Missing or invalid Koios content-range');
+            const count = Number(match[3]);
+            if (!Number.isSafeInteger(count) || count < 0 || (total !== undefined && count !== total) ||
+                rows.length > KOIOS_PAGE || offset + rows.length > count) throw new Error('Invalid Koios count');
+            total = count;
+            if (!rows.length) {
+                if (response.status !== 200 || match[1] !== undefined || offset !== 0 || count !== 0) throw new Error('Incomplete Koios page');
+                return result;
+            }
+            if (Number(match[1]) !== offset || Number(match[2]) !== offset + rows.length - 1) throw new Error('Invalid Koios range');
+            result.push(...rows);
+            offset += rows.length;
+            if (offset === count) return result;
+        }
     }
 
     async getLatestBlock(): Promise<{ height: number; slot: number; time: number }> {
@@ -104,31 +142,33 @@ export class Koios implements ChainProvider {
     }
 
     async getAssets(policyId: string): Promise<{ policyId: string; hex: string }[]> {
-        const res = await this.fetchKoios(`/policy_asset_list?_asset_policy=${policyId}`);
-        if (!Array.isArray(res)) return [];
-
-        return (
-            res?.reduce((agg: { policyId: string; hex: string }[], item: { asset_name: string; total_supply: string }) => {
-                const { asset_name, total_supply } = item;
-                if (asset_name.includes(AssetNameLabel.LBL_100) || total_supply === '0') return agg;
-                agg.push({ policyId, hex: asset_name });
-                return agg;
-            }, []) ?? []
-        );
+        const assets: { policyId: string; hex: string }[] = [];
+        const rows = await this.fetchCountedPages<{ asset_name: string; total_supply: string }>(`/policy_asset_list?_asset_policy=${encodeURIComponent(policyId)}&order=asset_name.asc`);
+        let previous: string | undefined;
+        for (const row of rows) {
+            if (!row || typeof row.asset_name !== 'string' || !/^(?:[0-9a-f]{2}){0,32}$/.test(row.asset_name) ||
+                typeof row.total_supply !== 'string' || !/^\d+$/.test(row.total_supply) || (previous !== undefined && row.asset_name <= previous)) {
+                throw new Error('Invalid or duplicate Koios asset');
+            }
+            previous = row.asset_name;
+            if (!row.asset_name.startsWith(AssetNameLabel.LBL_100) && BigInt(row.total_supply) !== BigInt(0)) assets.push({ policyId, hex: row.asset_name });
+        }
+        return assets;
     }
 
     async getAssetUtxo(policyId: string, hex: string): Promise<ChainProviderAsset | null> {
-        const tx = await this.getLatestTransactionForAsset(policyId, hex);
-        if (!tx) return null;
-
-        const payload = { _tx_hashes: [tx], _metadata: true, _assets: true, _scripts: true, _bytecode: true };
-        const res = await this.fetchKoios<KoiosTx[]>(`/tx_info`, 'POST', JSON.stringify(payload));
-        const [firstTransaction] = res;
-
-        const output = firstTransaction?.outputs?.find((o) =>
-            o.asset_list.some((a) => a.policy_id === policyId && a.asset_name === hex)
+        // A historical output containing the token is not proof that it remains unspent after a transfer or burn.
+        const rows = await this.fetchKoios<(KoiosTxOutput & { is_spent: boolean })[]>(
+            '/asset_utxos?is_spent=eq.false&order=block_height.desc,tx_hash.asc,tx_index.asc&limit=1', 'POST',
+        JSON.stringify({ _asset_list: [[policyId, hex]], _extended: true })
         );
-        if (!output) return null;
+        if (!Array.isArray(rows)) throw new Error('Invalid Koios asset_utxos response');
+        if (!rows.length) return null;
+        const [output] = rows;
+        if (output.is_spent !== false || !output.address || !output.tx_hash || !Number.isInteger(output.tx_index) ||
+            !output.asset_list.some(a => a.policy_id === policyId && a.asset_name === hex && /^[1-9]\d*$/.test(a.quantity))) {
+            throw new Error('Koios returned an invalid asset UTxO');
+        }
 
         const amount: { unit: string; quantity: string }[] = output.asset_list.map((a) => ({
             unit: `${a.policy_id}${a.asset_name}`,
@@ -136,16 +176,14 @@ export class Koios implements ChainProvider {
         }));
         amount.push({ unit: 'lovelace', quantity: output.value });
 
-        const chainProviderAsset: ChainProviderAsset = {
-            address: output.address ?? output.payment_addr!.bech32,
+        return {
+            address: output.address,
             amount,
             inline_datum: output.inline_datum?.bytes ?? null,
             output_index: output.tx_index,
-            tx_hash: firstTransaction.tx_hash,
+            tx_hash: output.tx_hash,
             data_hash: output.datum_hash
         };
-
-        return { ...chainProviderAsset, tx_hash: tx };
     }
 
     async getDatumFromHash(datumHash: string): Promise<string | null> {
@@ -183,10 +221,20 @@ export class Koios implements ChainProvider {
         }));
         amount.push({ unit: 'lovelace', quantity: output.value });
 
-        const inline_datum =
-            !output?.inline_datum?.bytes && output?.datum_hash
-                ? await this.getDatumFromHash(output.datum_hash)
-                : output.inline_datum?.bytes ?? null;
+        // A known preimage of a datum hash does not make that datum inline on this output.
+        const { datum_hash, inline_datum: inline } = output;
+        if (datum_hash !== null && (typeof datum_hash !== 'string' || !/^[0-9a-f]{64}$/.test(datum_hash))) {
+            throw new Error('Invalid Koios output datum hash');
+        }
+        let inline_datum: string | null = null;
+        if (inline !== null) {
+            const bytes = inline?.bytes;
+            if (typeof bytes !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(bytes) ||
+                blake2bHex(Buffer.from(bytes, 'hex'), undefined, 32) !== datum_hash) {
+                throw new Error('Incomplete or inconsistent Koios inline datum');
+            }
+            inline_datum = bytes;
+        }
 
         return {
             address: output.address ?? output.payment_addr!.bech32,
@@ -204,7 +252,7 @@ export class Koios implements ChainProvider {
         const res = await this.fetchKoios<KoiosTx[]>(
             `/tx_info`,
             'POST',
-            JSON.stringify({ _tx_hashes: [tx], _metadata: true, _assets: true })
+            JSON.stringify({ _tx_hashes: [tx], _metadata: true, _assets: true, _scripts: true, _bytecode: true })
         );
         const [firstTransaction] = res;
         if (!firstTransaction) throw providerNotFoundError('Koios', `Transaction ${tx}`);
@@ -307,24 +355,34 @@ export class Koios implements ChainProvider {
 
     async getAddressUTxOs(bech32Address: string): Promise<ChainProviderAsset[]> {
         const utxos: ChainProviderAsset[] = [];
-        for (let offset = 0; ; offset += KOIOS_PAGE) {
-            const page = await this.fetchKoios<KoiosTxOutput[]>(
-                `/address_utxos?offset=${offset}&limit=${KOIOS_PAGE}`,
-                'POST',
-                JSON.stringify(buildKoiosAddressUtxoRequestBody(bech32Address))
-            );
-            for (const output of page) {
-                utxos.push(await this.buildChainProviderAsset(output));
+        const rows = await this.fetchCountedPages<KoiosTxOutput & { is_spent: boolean }>(
+            '/address_utxos?order=tx_hash.asc,tx_index.asc', 'POST', JSON.stringify(buildKoiosAddressUtxoRequestBody(bech32Address))
+        );
+        let previous: { hash: string; index: number } | undefined;
+        for (const output of rows) {
+            if (!output || output.address !== bech32Address || output.is_spent !== false || !/^[0-9a-f]{64}$/.test(output.tx_hash) ||
+                !Number.isSafeInteger(output.tx_index) || output.tx_index < 0 || typeof output.value !== 'string' || !/^[1-9]\d*$/.test(output.value) ||
+                (previous && (output.tx_hash < previous.hash || (output.tx_hash === previous.hash && output.tx_index <= previous.index))) ||
+                !(output.asset_list === null || Array.isArray(output.asset_list))) throw new Error('Invalid or duplicate Koios address UTxO');
+            const seen = new Set<string>();
+            for (const asset of output.asset_list ?? []) {
+                if (!asset || typeof asset.policy_id !== 'string' || !/^[0-9a-f]{56}$/.test(asset.policy_id) || typeof asset.asset_name !== 'string' ||
+                    !/^(?:[0-9a-f]{2}){0,32}$/.test(asset.asset_name) || typeof asset.quantity !== 'string' || !/^[1-9]\d*$/.test(asset.quantity) ||
+                    seen.has(asset.policy_id + asset.asset_name)) throw new Error('Invalid Koios UTxO asset');
+                seen.add(asset.policy_id + asset.asset_name);
             }
-            if (page.length < KOIOS_PAGE) return utxos;
+            previous = { hash: output.tx_hash, index: output.tx_index };
+            utxos.push(await this.buildChainProviderAsset({ ...output, asset_list: output.asset_list ?? [] }));
         }
+        return utxos;
     }
 
     async getProtocolParameters(): Promise<ChainProtocolParameters> {
         // The tip's epoch, not the newest epoch_params row: rows for the next epoch can appear before it starts.
         const [tip] = await this.fetchKoios<{ epoch_no: number }[]>('/tip');
+        if (!Number.isSafeInteger(tip?.epoch_no) || tip.epoch_no < 0) throw new Error('Invalid Koios tip epoch');
         const [p] = await this.fetchKoios<any[]>(`/epoch_params?_epoch_no=${tip.epoch_no}`);
-        if (!p) throw providerNotFoundError('Koios', `Protocol parameters for epoch ${tip.epoch_no}`);
+        if (!p || p.epoch_no !== tip.epoch_no) throw new Error(`Koios did not return protocol parameters for epoch ${tip.epoch_no}`);
         return {
             epoch: p.epoch_no,
             min_fee_a: p.min_fee_a,
@@ -343,13 +401,17 @@ export class Koios implements ChainProvider {
 
     async getTxOutputConsumer(txHash: string, outputIndex: number): Promise<string | null> {
         const ref = `${txHash}#${outputIndex}`;
-        const [utxo] = await this.fetchKoios<{ address: string; block_height: number; is_spent: boolean }[]>(
+        const rows = await this.fetchKoios<{ tx_hash: string; tx_index: number; address: string; block_height: number; is_spent: boolean }[]>(
             '/utxo_info',
             'POST',
             JSON.stringify({ _utxo_refs: [ref], _extended: false })
         );
-        if (!utxo) throw providerNotFoundError('Koios', `Output ${ref}`);
-        if (!utxo.is_spent) return null;
+        if (Array.isArray(rows) && rows.length === 0) throw providerNotFoundError('Koios', `Output ${ref}`);
+        const utxo = rows?.[0];
+        if (!Array.isArray(rows) || rows.length !== 1 || utxo?.tx_hash !== txHash || utxo.tx_index !== outputIndex || typeof utxo.is_spent !== 'boolean') {
+            throw new Error(`Invalid Koios utxo_info response for ${ref}`);
+        }
+        if (utxo.is_spent === false) return null;
 
         // Koios has no spent-by index: scan the txs touching the output's address from its block on
         // (inclusive: a chained spend can land in the same block) for the one that consumes it.

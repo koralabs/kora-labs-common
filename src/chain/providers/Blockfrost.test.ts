@@ -3,7 +3,7 @@ import { Blockfrost } from './Blockfrost';
 // Drive the provider through an injected fetcher (fetchProviderJson uses global fetch) by stubbing
 // globalThis.fetch. Assertions target externally-visible behavior (URLs hit, parsed shape, the
 // burn-freshness guard) — not implementation details.
-const cfg = { network: 'preview', blockfrostApiKey: 'test-project' };
+const cfg = { network: 'preview', demeterBlockfrostApiKey: 'test-port' };
 
 const responses: Record<string, any> = {};
 const setResponse = (matcher: string, body: any, status = 200) => {
@@ -33,12 +33,16 @@ afterEach(() => {
 });
 
 describe('Blockfrost provider', () => {
-    it('hits the network-correct host with the configured project id path', async () => {
-        setResponse('blocks/latest', { height: 1, slot: 2, time: 3 });
-        const bf = new Blockfrost(cfg);
-        const block = await bf.getLatestBlock();
-        expect(block).toEqual({ height: 1, slot: 2, time: 3 });
-        expect(calledUrls[0]).toContain('https://cardano-preview.blockfrost.io/api/v0/blocks/latest');
+    it.each(['preview', 'preprod', 'mainnet'])('reads %s through the authenticated Demeter root without a legacy project id', async network => {
+        const tip = { height: 1, slot: 2, time: 3 };
+        globalThis.fetch = (async (url, init) => {
+            if (url !== `https://cardano-${network}.blockfrost-m1.dmtr.host/blocks/latest` || new Headers(init?.headers).get('dmtr-api-key') !== 'test-port' || new Headers(init?.headers).has('project_id')) {
+                return new Response('{}', { status: 401 });
+            }
+            return Response.json(tip);
+        }) as typeof fetch;
+        expect(await new Blockfrost({ ...cfg, network }).getLatestBlock()).toEqual(tip);
+        await expect(new Blockfrost({ network }).getLatestBlock()).rejects.toThrow(/DEMETER_BLOCKFROST_API_KEY/);
     });
 
     it('getAssetUtxo returns null for a burned asset (quantity 0) without fetching the tx', async () => {
@@ -182,10 +186,11 @@ describe('Blockfrost provider: lookups and paging', () => {
     });
 
     it('getTxOutputConsumer returns the consuming tx or null for unspent outputs, and throws not-found for a missing output index', async () => {
-        setResponse('/txs/txc/utxos', { outputs: [{ output_index: 0, consumed_by_tx: 'spender' }, { output_index: 1 }] });
+        setResponse('/txs/txc/utxos', { outputs: [{ output_index: 0, consumed_by_tx: 'spender' }, { output_index: 1, consumed_by_tx: null }, { output_index: 2 }] });
         const bf = new Blockfrost(cfg);
         expect(await bf.getTxOutputConsumer('txc', 0)).toBe('spender');
         expect(await bf.getTxOutputConsumer('txc', 1)).toBeNull();
+        await expect(bf.getTxOutputConsumer('txc', 2)).rejects.toThrow(/consumed_by_tx/);
         await expect(bf.getTxOutputConsumer('txc', 9)).rejects.toMatchObject({ status: 404 });
     });
 

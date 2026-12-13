@@ -5,7 +5,8 @@ import {
     fetchOutputDatumCbor, fetchTxPlacement, fetchTxUtxos, hexOf, LBL_100, lovelaceOf, scriptEnterpriseAddress, waitForOutputConsumed,
     waitForTxConfirmation
 } from './onChain';
-import { resetRateLimits } from '../chain/transport/rateLimit';
+import { RateLimitedError, resetRateLimits } from '../chain/transport/rateLimit';
+import { blockfrostGet } from './blockfrost';
 
 type Routes = Record<string, unknown | (() => unknown)>;
 // Fake Blockfrost at the network boundary: a path maps to a body (or a function returning one); anything else is 404.
@@ -66,6 +67,38 @@ describe('pure helpers', () => {
 });
 
 describe('chain reads', () => {
+    it('returns the first plain-text 429 wait and fences the caller until expiry', async () => {
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+        const paths: string[] = [];
+        const chain = {
+            network: 'preview' as const, blockfrostApiKey: 'offline-only',
+            fetchFn: (async (url: string | URL | Request) => {
+                const path = new URL(String(url)).pathname;
+                paths.push(path);
+                if (path === '/api/v0/txs/held') return new Response('wait', { status: 429, headers: { 'Retry-After': '60' } });
+                return Response.json({ network: 'preview' });
+            }) as typeof fetch
+        };
+        const expectWait = async (path: string, retryAfterMs: number) => {
+            const result = await blockfrostGet(chain, path).catch((error: unknown) => error);
+            expect(result).toBeInstanceOf(RateLimitedError);
+            expect(result).toMatchObject({ retryAfterMs });
+        };
+        try {
+            // Without the GET opt-in, the first response throws a generic parse/status error.
+            await expectWait('/txs/held', 60_000);
+            clock.mockReturnValue(6000);
+            await expectWait('/network', 55_000);
+            expect(paths).toEqual(['/api/v0/txs/held']);
+            clock.mockReturnValue(61_001);
+            await expect(blockfrostGet(chain, '/network')).resolves.toEqual({ network: 'preview' });
+            expect(paths).toEqual(['/api/v0/txs/held', '/api/v0/network']);
+        } finally {
+            clock.mockRestore();
+            resetRateLimits();
+        }
+    });
+
     it('fetchTxUtxos returns the body and throws on 404', async () => {
         const { chain } = fixture({ [`/txs/${HASH}/utxos`]: { hash: HASH, inputs: [], outputs: [out(0)] } });
         expect((await fetchTxUtxos(chain, HASH)).outputs).toHaveLength(1);

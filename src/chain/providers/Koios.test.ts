@@ -37,25 +37,10 @@ describe('Koios provider', () => {
         expect(calledUrls[0]).toContain('https://api.koios.rest/api/v1/blocks');
     });
 
-    it('getAssetUtxo parses the current output for the asset from tx_info', async () => {
-        setResponse('/asset_txs', [{ tx_hash: 'txk' }]);
-        setResponse('/tx_info', [
-            {
-                tx_hash: 'txk',
-                outputs: [
-                    {
-                        value: '2000000',
-                        tx_hash: 'txk',
-                        tx_index: 1,
-                        asset_list: [{ policy_id: 'pol', asset_name: '001', quantity: '1' }],
-                        datum_hash: null,
-                        payment_addr: { bech32: 'addr1' },
-                        inline_datum: { bytes: 'd8', value: null },
-                        reference_script: null
-                    }
-                ]
-            }
-        ]);
+    it('getAssetUtxo resolves the current unspent output, not the historical recipient', async () => {
+        setResponse('/asset_utxos', [{ value: '2000000', tx_hash: 'txk', tx_index: 1, is_spent: false,
+            asset_list: [{ policy_id: 'pol', asset_name: '001', quantity: '1' }], datum_hash: null,
+            address: 'addr1', inline_datum: { bytes: 'd8', value: null }, reference_script: null }]);
         const utxo = await new Koios(cfg).getAssetUtxo('pol', '001');
         expect(utxo?.tx_hash).toBe('txk');
         expect(utxo?.address).toBe('addr1');
@@ -66,8 +51,10 @@ describe('Koios provider', () => {
         ]);
     });
 
-    it('getAssetUtxo returns null when the asset has no latest tx', async () => {
-        setResponse('/asset_txs', []);
+    it('getAssetUtxo returns null for a burned asset even if its historical recipient exists', async () => {
+        setResponse('/asset_txs', [{ tx_hash: 'old' }]);
+        setResponse('/tx_info', [{ tx_hash: 'old', outputs: [{ address: 'old-holder', asset_list: [{ policy_id: 'pol', asset_name: '001', quantity: '1' }] }] }]);
+        setResponse('/asset_utxos', []);
         expect(await new Koios(cfg).getAssetUtxo('pol', '001')).toBeNull();
     });
 });

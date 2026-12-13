@@ -11,7 +11,7 @@ import { protocolParametersFromChain } from '../../txBuild/blockfrost';
 const params = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'previewProtocolParams.json'), 'utf8'));
 const cip68 = JSON.parse(readFileSync(join(__dirname, '..', 'datum', 'fixtures', 'cip68PreviewAssets.json'), 'utf8')).assets[0];
 
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 type Handler = (url: string, body: any) => Reply | undefined;
 let handlers: Handler[] = [];
 const calls: { url: string; body: any }[] = [];
@@ -24,7 +24,8 @@ beforeEach(() => {
         calls.push({ url, body });
         const reply = handlers.map((h) => h(url, body)).find(Boolean) ?? { status: 404, body: { status_code: 404, error: 'Not Found', message: 'nope' } };
         const status = reply.status ?? 200;
-        return { ok: status < 400, status, statusText: status < 400 ? 'OK' : 'ERR', text: async () => JSON.stringify(reply.body) };
+        const headers = new Headers(reply.headers);
+        return { ok: status < 400, status, statusText: status < 400 ? 'OK' : 'ERR', headers, text: async () => JSON.stringify(reply.body) };
     };
 });
 afterEach(() => {
@@ -33,7 +34,7 @@ afterEach(() => {
 const on = (fragment: string, reply: (url: string, body: any) => Reply | undefined) =>
     handlers.push((url, body) => (url.includes(fragment) ? reply(url, body) : undefined));
 
-const cfg = { network: 'preview', blockfrostApiKey: 'bf' };
+const cfg = { network: 'preview', demeterBlockfrostApiKey: 'port' };
 const ADDR = 'addr_test1wzrm0kphxfu8c45j5ktnm4dsy3r5qc3yzp46yfmra6pk34sg8yh67';
 const TX = 'aa'.repeat(32);
 const CONSUMER = 'cc'.repeat(32);
@@ -47,18 +48,41 @@ const koiosRow = (i: number) => ({
     epoch_no: 1431,
     block_height: 4694612,
     block_time: 1790313854,
-    datum_hash: 'c385',
+    datum_hash: '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec',
     inline_datum: { bytes: 'd87980', value: {} },
     reference_script: null,
     asset_list: [{ policy_id: 'ab'.repeat(28), asset_name: '01', fingerprint: 'asset1', decimals: 0, quantity: '1' }],
     is_spent: false
 });
 
+describe('getAssets', () => {
+    it.each(['Koios', 'Demeter'])('returns every policy page on %s, excluding burned/reference entries', async name => {
+        const demeter = name === 'Demeter';
+        const size = demeter ? 100 : 1000;
+        const hexes = Array.from({ length: size }, (_, i) => `aa${i.toString(16).padStart(4, '0')}`);
+        on(demeter ? '/assets/policy/' : '/policy_asset_list', url => {
+            const query = new URL(url).searchParams;
+            if (demeter) {
+                const rows = query.get('page') === '1' ? hexes : ['bb', 'cc', '000643b0aa'];
+                return { body: rows.map(hex => ({ asset: `pol${hex}`, quantity: hex === 'cc' ? '0' : '1' })) };
+            }
+            expect(query.get('order')).toBe('asset_name.asc');
+            const all = ['000643b0aa', ...hexes, 'bb', 'cc'];
+            const offset = Number(query.get('offset'));
+            const rows = all.slice(offset, offset + size);
+            return { status: 206, headers: { 'content-range': `${offset}-${offset + rows.length - 1}/${all.length}` }, body: rows.map(hex => ({ asset_name: hex, total_supply: hex === 'cc' ? '0' : '1' })) };
+        });
+        const provider = demeter ? new Blockfrost(cfg) : new Koios(cfg);
+        expect((await provider.getAssets('pol')).map(asset => asset.hex)).toEqual([...hexes, 'bb']);
+    });
+});
+
 describe('getAddressUTxOs', () => {
     it('Koios: maps address_utxos rows (`address`, not tx_info `payment_addr`) and reads every page', async () => {
         on('/address_utxos', (url) => {
             const offset = Number(new URL(url).searchParams.get('offset'));
-            return { body: offset === 0 ? Array.from({ length: 1000 }, (_, i) => koiosRow(i)) : [koiosRow(1000)] };
+            const rows = offset === 0 ? Array.from({ length: 1000 }, (_, i) => koiosRow(i)) : [koiosRow(1000)];
+            return { status: 206, headers: { 'content-range': `${offset}-${offset + rows.length - 1}/1001` }, body: rows };
         });
         const utxos = await new Koios(cfg).getAddressUTxOs(ADDR);
         expect(utxos).toHaveLength(1001);
@@ -71,11 +95,11 @@ describe('getAddressUTxOs', () => {
             inline_datum: 'd87980',
             output_index: 1000,
             tx_hash: TX,
-            data_hash: 'c385',
+            data_hash: '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec',
             reference_script_hash: null,
             reference_script_cbor: null
         });
-        expect(calls.map((c) => new URL(c.url).search)).toEqual(['?offset=0&limit=1000', '?offset=1000&limit=1000']);
+        expect(calls.map((c) => new URL(c.url).search)).toEqual(['?order=tx_hash.asc%2Ctx_index.asc&offset=0&limit=1000', '?order=tx_hash.asc%2Ctx_index.asc&offset=1000&limit=1000']);
     });
 
     it('Blockfrost: pages past 100 (never truncates) and an address that never received funds (404) has none', async () => {
@@ -88,6 +112,25 @@ describe('getAddressUTxOs', () => {
 });
 
 describe('getTxUtxos', () => {
+    it('preserves no datum, hash-only and inline outputs even when the hash preimage is known', async () => {
+        const row = koiosRow(0);
+        on('/tx_info', (_, body) => ({ body: [{ tx_hash: TX, outputs: [
+            { ...row, datum_hash: null, inline_datum: null },
+            { ...row, tx_index: 1, inline_datum: null },
+            { ...row, tx_index: 2, inline_datum: { bytes: body._scripts && body._bytecode ? 'd87980' : null } }
+        ] }] }));
+        on('/datum_info', () => ({ body: [{ datum_hash: row.datum_hash, bytes: 'd87980' }] }));
+        const { outputs } = await new Koios(cfg).getTxUtxos(TX);
+        expect(outputs.map(o => [o.output_index, o.data_hash, o.inline_datum])).toEqual([
+            [0, null, null], [1, row.datum_hash, null], [2, row.datum_hash, 'd87980']
+        ]);
+    });
+
+    it.each([undefined, { bytes: null }, { bytes: '00' }])('refuses missing or contradictory inline evidence (%p)', async inline_datum => {
+        on('/tx_info', () => ({ body: [{ tx_hash: TX, outputs: [{ ...koiosRow(0), inline_datum }] }] }));
+        await expect(new Koios(cfg).getTxUtxos(TX)).rejects.toThrow(/inline datum/);
+    });
+
     it('Koios: a tx that is not on chain is a 404 (Koios answers []), not a tx with no outputs', async () => {
         on('/tx_info', () => ({ body: [] }));
         await expect(new Koios(cfg).getTxUtxos(TX)).rejects.toMatchObject({ status: 404 });
@@ -128,6 +171,15 @@ describe('getTxOutputConsumer', () => {
         await expect(koios.getTxOutputConsumer(TX, 9)).rejects.toMatchObject({ status: 404 });
     });
 
+    it('Koios: an unspent answer must identify the requested output and explicitly report its state', async () => {
+        const row = koiosRow(0);
+        for (const invalid of [{ ...row, tx_hash: CONSUMER }, { ...row, tx_index: 1 }, { ...row, is_spent: undefined }, { ...row, is_spent: null }]) {
+            handlers = [];
+            on('/utxo_info', () => ({ body: [invalid] }));
+            await expect(new Koios(cfg).getTxOutputConsumer(TX, 0)).rejects.toThrow(/utxo_info/);
+        }
+    });
+
     it('Koios: a spent output whose consumer cannot be found is an error, never "unspent"', async () => {
         on('/utxo_info', () => ({ body: [{ ...koiosRow(0), is_spent: true }] }));
         on('/address_txs', () => ({ body: [] }));
@@ -147,6 +199,10 @@ describe('getProtocolParameters', () => {
         expect(built.minFeeA).toBe(BigInt(44));
         expect(built.coinsPerUtxoByte).toBe(BigInt(4310));
         expect([...built.costModels.values()].map((m) => m.length)).toEqual([332, 332, 350]);
+        handlers = [];
+        on('/tip', () => ({ body: params.koiosTip }));
+        on('/epoch_params?_epoch_no=1431', () => ({ body: [{ ...params.koiosEpochParams[0], epoch_no: 1432 }] }));
+        await expect(new Koios(cfg).getProtocolParameters()).rejects.toThrow(/epoch/);
     });
 });
 
@@ -174,17 +230,17 @@ describe('getAssetOnchainMetadata', () => {
 });
 
 describe('ChainProviderFailover over the concrete providers', () => {
-    it('a Blockfrost outage is answered by Koios; only when both fail does the read fail', async () => {
-        on('blockfrost.io', () => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } }));
-        on('/address_utxos', () => ({ body: [koiosRow(3)] }));
-        const failover = new ChainProviderFailover(buildChainProviders(cfg));
+    it('a Demeter outage is answered by Koios; only when both fail does the read fail', async () => {
+        on('blockfrost-m1.dmtr.host', () => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } }));
+        on('/address_utxos', () => ({ status: 200, headers: { 'content-range': '0-0/1' }, body: [koiosRow(3)] }));
+        const failover = new ChainProviderFailover(buildChainProviders(cfg), { random: () => 0.99 });
         expect((await failover.getAddressUTxOs(ADDR)).map((u) => u.output_index)).toEqual([3]);
         handlers = [() => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } })];
         await expect(failover.getAddressUTxOs(ADDR)).rejects.toMatchObject({ status: 402 });
     });
 
     it('when one provider says 404 and the other is down, the read is a 404 whichever provider was tried first', async () => {
-        on('blockfrost.io', () => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } }));
+        on('blockfrost-m1.dmtr.host', () => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } }));
         on('/tx_info', () => ({ body: [] }));
         for (const random of [0, 0.99]) {
             const failover = new ChainProviderFailover(buildChainProviders(cfg), { random: () => random, unhealthyCooldownMs: 0 });
@@ -195,16 +251,16 @@ describe('ChainProviderFailover over the concrete providers', () => {
     it('a 404 falls through to the next provider but does not bench the provider that answered it', async () => {
         let now = 0;
         const order: string[] = [];
-        on('blockfrost.io', () => (order.push('Blockfrost'), undefined));
+        on('blockfrost-m1.dmtr.host', () => (order.push('Demeter'), undefined));
         on('koios.rest', () => (order.push('Koios'), { body: [{ tx_hash: TX, outputs: [] }] }));
         const failover = new ChainProviderFailover(buildChainProviders(cfg), { now: () => now, random: () => 0.99 });
         // random 0.99 starts on Blockfrost (index 1 of the healthy pool); its 404 falls through to Koios
         expect(await failover.getTxUtxos(TX)).toEqual({ outputs: [] });
-        expect(order).toEqual(['Blockfrost', 'Koios']);
+        expect(order).toEqual(['Demeter', 'Koios']);
         order.length = 0;
         now = 1000;
         await failover.getTxUtxos(TX);
         // Blockfrost is still in the healthy pool (a benched provider would leave only Koios to start on)
-        expect(order[0]).toBe('Blockfrost');
+        expect(order[0]).toBe('Demeter');
     });
 });
