@@ -48,7 +48,7 @@ const koiosRow = (i: number) => ({
     epoch_no: 1431,
     block_height: 4694612,
     block_time: 1790313854,
-    datum_hash: 'c385',
+    datum_hash: '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec',
     inline_datum: { bytes: 'd87980', value: {} },
     reference_script: null,
     asset_list: [{ policy_id: 'ab'.repeat(28), asset_name: '01', fingerprint: 'asset1', decimals: 0, quantity: '1' }],
@@ -95,7 +95,7 @@ describe('getAddressUTxOs', () => {
             inline_datum: 'd87980',
             output_index: 1000,
             tx_hash: TX,
-            data_hash: 'c385',
+            data_hash: '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec',
             reference_script_hash: null,
             reference_script_cbor: null
         });
@@ -112,6 +112,25 @@ describe('getAddressUTxOs', () => {
 });
 
 describe('getTxUtxos', () => {
+    it('preserves no datum, hash-only and inline outputs even when the hash preimage is known', async () => {
+        const row = koiosRow(0);
+        on('/tx_info', (_, body) => ({ body: [{ tx_hash: TX, outputs: [
+            { ...row, datum_hash: null, inline_datum: null },
+            { ...row, tx_index: 1, inline_datum: null },
+            { ...row, tx_index: 2, inline_datum: { bytes: body._scripts && body._bytecode ? 'd87980' : null } }
+        ] }] }));
+        on('/datum_info', () => ({ body: [{ datum_hash: row.datum_hash, bytes: 'd87980' }] }));
+        const { outputs } = await new Koios(cfg).getTxUtxos(TX);
+        expect(outputs.map(o => [o.output_index, o.data_hash, o.inline_datum])).toEqual([
+            [0, null, null], [1, row.datum_hash, null], [2, row.datum_hash, 'd87980']
+        ]);
+    });
+
+    it.each([undefined, { bytes: null }, { bytes: '00' }])('refuses missing or contradictory inline evidence (%p)', async inline_datum => {
+        on('/tx_info', () => ({ body: [{ tx_hash: TX, outputs: [{ ...koiosRow(0), inline_datum }] }] }));
+        await expect(new Koios(cfg).getTxUtxos(TX)).rejects.toThrow(/inline datum/);
+    });
+
     it('Koios: a tx that is not on chain is a 404 (Koios answers []), not a tx with no outputs', async () => {
         on('/tx_info', () => ({ body: [] }));
         await expect(new Koios(cfg).getTxUtxos(TX)).rejects.toMatchObject({ status: 404 });

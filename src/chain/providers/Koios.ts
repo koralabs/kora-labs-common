@@ -1,3 +1,4 @@
+import { blake2bHex } from 'blakejs';
 import { AssetNameLabel } from '../../types';
 import { ICreatorDefaults } from '../../handles/interfaces';
 import { AccountAsset, AddressInfo, ChainProtocolParameters, ChainProvider, ChainProviderAsset, ChainProviderUtxo } from '../failover/interfaces';
@@ -220,10 +221,20 @@ export class Koios implements ChainProvider {
         }));
         amount.push({ unit: 'lovelace', quantity: output.value });
 
-        const inline_datum =
-            !output?.inline_datum?.bytes && output?.datum_hash
-                ? await this.getDatumFromHash(output.datum_hash)
-                : output.inline_datum?.bytes ?? null;
+        // A known preimage of a datum hash does not make that datum inline on this output.
+        const { datum_hash, inline_datum: inline } = output;
+        if (datum_hash !== null && (typeof datum_hash !== 'string' || !/^[0-9a-f]{64}$/.test(datum_hash))) {
+            throw new Error('Invalid Koios output datum hash');
+        }
+        let inline_datum: string | null = null;
+        if (inline !== null) {
+            const bytes = inline?.bytes;
+            if (typeof bytes !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(bytes) ||
+                blake2bHex(Buffer.from(bytes, 'hex'), undefined, 32) !== datum_hash) {
+                throw new Error('Incomplete or inconsistent Koios inline datum');
+            }
+            inline_datum = bytes;
+        }
 
         return {
             address: output.address ?? output.payment_addr!.bech32,
@@ -241,7 +252,7 @@ export class Koios implements ChainProvider {
         const res = await this.fetchKoios<KoiosTx[]>(
             `/tx_info`,
             'POST',
-            JSON.stringify({ _tx_hashes: [tx], _metadata: true, _assets: true })
+            JSON.stringify({ _tx_hashes: [tx], _metadata: true, _assets: true, _scripts: true, _bytecode: true })
         );
         const [firstTransaction] = res;
         if (!firstTransaction) throw providerNotFoundError('Koios', `Transaction ${tx}`);
