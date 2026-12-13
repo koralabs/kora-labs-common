@@ -91,6 +91,8 @@ export interface ProviderRequestOptions {
     /** Longest server-stated rate-limit wait to sit out in-process; longer waits throw RateLimitedError. */
     maxRateLimitWaitMs?: number;
     fetcher?: ProviderFetcher;
+    /** Observe status and headers only after provider-level success. */
+    onSuccessResponse?: (response: RateLimitResponse) => void;
 }
 
 const DEFAULT_MAX_RPS = 5;
@@ -378,7 +380,8 @@ export const fetchProviderJson = async <T>({
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     rateLimitKey = provider,
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
-    fetcher = defaultFetch
+    fetcher = defaultFetch,
+    onSuccessResponse
 }: ProviderRequestOptions): Promise<T> => {
     let attempt = 0;
     let rateLimitWaits = 0;
@@ -423,6 +426,7 @@ export const fetchProviderJson = async <T>({
                     throw error;
                 }
             } else {
+                onSuccessResponse?.(response);
                 return parsed as T;
             }
         } catch (error: any) {

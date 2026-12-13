@@ -11,7 +11,7 @@ import { protocolParametersFromChain } from '../../txBuild/blockfrost';
 const params = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'previewProtocolParams.json'), 'utf8'));
 const cip68 = JSON.parse(readFileSync(join(__dirname, '..', 'datum', 'fixtures', 'cip68PreviewAssets.json'), 'utf8')).assets[0];
 
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 type Handler = (url: string, body: any) => Reply | undefined;
 let handlers: Handler[] = [];
 const calls: { url: string; body: any }[] = [];
@@ -24,7 +24,8 @@ beforeEach(() => {
         calls.push({ url, body });
         const reply = handlers.map((h) => h(url, body)).find(Boolean) ?? { status: 404, body: { status_code: 404, error: 'Not Found', message: 'nope' } };
         const status = reply.status ?? 200;
-        return { ok: status < 400, status, statusText: status < 400 ? 'OK' : 'ERR', text: async () => JSON.stringify(reply.body) };
+        const headers = new Headers(reply.headers);
+        return { ok: status < 400, status, statusText: status < 400 ? 'OK' : 'ERR', headers, text: async () => JSON.stringify(reply.body) };
     };
 });
 afterEach(() => {
@@ -61,9 +62,15 @@ describe('getAssets', () => {
         const hexes = Array.from({ length: size }, (_, i) => `aa${i.toString(16).padStart(4, '0')}`);
         on(demeter ? '/assets/policy/' : '/policy_asset_list', url => {
             const query = new URL(url).searchParams;
-            const first = demeter ? query.get('page') === '1' : query.get('offset') === '0';
-            const rows = first ? hexes : ['bb', 'cc', '000643b0aa'];
-            return { body: rows.map(hex => demeter ? { asset: `pol${hex}`, quantity: hex === 'cc' ? '0' : '1' } : { asset_name: hex, total_supply: hex === 'cc' ? '0' : '1' }) };
+            if (demeter) {
+                const rows = query.get('page') === '1' ? hexes : ['bb', 'cc', '000643b0aa'];
+                return { body: rows.map(hex => ({ asset: `pol${hex}`, quantity: hex === 'cc' ? '0' : '1' })) };
+            }
+            expect(query.get('order')).toBe('asset_name.asc');
+            const all = ['000643b0aa', ...hexes, 'bb', 'cc'];
+            const offset = Number(query.get('offset'));
+            const rows = all.slice(offset, offset + size);
+            return { status: 206, headers: { 'content-range': `${offset}-${offset + rows.length - 1}/${all.length}` }, body: rows.map(hex => ({ asset_name: hex, total_supply: hex === 'cc' ? '0' : '1' })) };
         });
         const provider = demeter ? new Blockfrost(cfg) : new Koios(cfg);
         expect((await provider.getAssets('pol')).map(asset => asset.hex)).toEqual([...hexes, 'bb']);
@@ -74,7 +81,8 @@ describe('getAddressUTxOs', () => {
     it('Koios: maps address_utxos rows (`address`, not tx_info `payment_addr`) and reads every page', async () => {
         on('/address_utxos', (url) => {
             const offset = Number(new URL(url).searchParams.get('offset'));
-            return { body: offset === 0 ? Array.from({ length: 1000 }, (_, i) => koiosRow(i)) : [koiosRow(1000)] };
+            const rows = offset === 0 ? Array.from({ length: 1000 }, (_, i) => koiosRow(i)) : [koiosRow(1000)];
+            return { status: 206, headers: { 'content-range': `${offset}-${offset + rows.length - 1}/1001` }, body: rows };
         });
         const utxos = await new Koios(cfg).getAddressUTxOs(ADDR);
         expect(utxos).toHaveLength(1001);
@@ -91,7 +99,7 @@ describe('getAddressUTxOs', () => {
             reference_script_hash: null,
             reference_script_cbor: null
         });
-        expect(calls.map((c) => new URL(c.url).search)).toEqual(['?offset=0&limit=1000', '?offset=1000&limit=1000']);
+        expect(calls.map((c) => new URL(c.url).search)).toEqual(['?order=tx_hash.asc%2Ctx_index.asc&offset=0&limit=1000', '?order=tx_hash.asc%2Ctx_index.asc&offset=1000&limit=1000']);
     });
 
     it('Blockfrost: pages past 100 (never truncates) and an address that never received funds (404) has none', async () => {
@@ -205,7 +213,7 @@ describe('getAssetOnchainMetadata', () => {
 describe('ChainProviderFailover over the concrete providers', () => {
     it('a Demeter outage is answered by Koios; only when both fail does the read fail', async () => {
         on('blockfrost-m1.dmtr.host', () => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } }));
-        on('/address_utxos', () => ({ body: [koiosRow(3)] }));
+        on('/address_utxos', () => ({ status: 200, headers: { 'content-range': '0-0/1' }, body: [koiosRow(3)] }));
         const failover = new ChainProviderFailover(buildChainProviders(cfg), { random: () => 0.99 });
         expect((await failover.getAddressUTxOs(ADDR)).map((u) => u.output_index)).toEqual([3]);
         handlers = [() => ({ status: 402, body: { status_code: 402, error: 'Project Over Limit', message: 'Usage is over limit.' } })];

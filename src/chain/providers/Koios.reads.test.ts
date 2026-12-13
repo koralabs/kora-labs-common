@@ -71,6 +71,12 @@ describe('Koios read paths', () => {
     });
 
     it('getAssets skips CIP-68 reference tokens and burned (zero supply) assets', async () => {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const offset = Number(new URL(String(input)).searchParams.get('offset'));
+            const rows = responses['/policy_asset_list'];
+            if (!Array.isArray(rows)) return new Response(JSON.stringify(rows), { status: 200 });
+            return new Response(JSON.stringify(offset ? [] : rows), { status: 200, headers: { 'content-range': offset ? `*/${rows.length}` : `0-${rows.length - 1}/${rows.length}` } });
+        }) as typeof fetch;
         responses['/policy_asset_list'] = [
             { asset_name: '000643b0aa', total_supply: '1' },
             { asset_name: '000de140bb', total_supply: '1' },
