@@ -3,7 +3,7 @@ import { ICreatorDefaults } from '../../handles/interfaces';
 import { AccountAsset, AddressInfo, ChainProtocolParameters, ChainProvider, ChainProviderAsset, ChainProviderUtxo } from '../failover/interfaces';
 import { fetchProviderJson, providerNotFoundError } from '../transport/fetchProviderJson';
 import { getImageDataFromDatum } from '../datum/imageDatum';
-import { ChainProviderConfig, defaultApiHost } from '../providerConfig';
+import { ChainProviderConfig, defaultApiHost, normalizeNetwork } from '../providerConfig';
 
 export interface DrepMetadataValue {
     '@value': string;
@@ -30,23 +30,26 @@ interface DrepMetadata {
     };
 }
 
-export class Blockfrost implements ChainProvider {
-    name = 'Blockfrost';
+/** Read a Blockfrost-format route on Demeter. Network selects a fixed origin; the port key is header-only. */
+export const fetchDemeterJson = async <T>(config: Pick<ChainProviderConfig, 'network' | 'demeterBlockfrostApiKey'>, path: string): Promise<T> => {
+    const network = normalizeNetwork(config.network);
+    const key = config.demeterBlockfrostApiKey?.trim();
+    if (!key) throw new Error('DEMETER_BLOCKFROST_API_KEY is required for Demeter REST');
+    return fetchProviderJson<T>({
+        provider: 'Demeter',
+        url: `https://cardano-${network}.blockfrost-m1.dmtr.host/${path.replace(/^\/+/, '')}`,
+        headers: { 'dmtr-api-key': key, 'Content-Type': 'application/json' },
+        rateLimitKey: `DemeterREST:${network}`
+    });
+};
+
+export class Demeter implements ChainProvider {
+    readonly name = 'Demeter';
 
     constructor(private readonly config: ChainProviderConfig) {}
 
-    private async fetchBlockfrost(path: string): Promise<any> {
-        const normalizedPath = path.startsWith('/') ? path.slice(1) : path;
-        const url = `https://cardano-${this.config.network.toLowerCase()}.blockfrost.io/api/v0/${normalizedPath}`;
-
-        return fetchProviderJson<any>({
-            provider: 'Blockfrost',
-            url,
-            headers: {
-                'Content-Type': 'application/json',
-                project_id: this.config.blockfrostApiKey ?? ''
-            }
-        });
+    private fetchBlockfrost(path: string): Promise<any> {
+        return fetchDemeterJson(this.config, path);
     }
 
     async getDrepMetadata(drepId: string): Promise<DrepMetadata> {
@@ -64,18 +67,17 @@ export class Blockfrost implements ChainProvider {
     }
 
     async getAssets(policyId: string): Promise<{ policyId: string; hex: string }[]> {
-        const res = await this.fetchBlockfrost(`/assets/policy/${policyId}`);
-        if (!Array.isArray(res)) return [];
-
-        return (
-            res?.reduce((agg: { policyId: string; hex: string }[], item: any) => {
-                const { asset, quantity } = item;
-                const [, hex] = asset.split(policyId);
-                if (hex.includes(AssetNameLabel.LBL_100) || quantity === '0') return agg;
-                agg.push({ policyId, hex });
-                return agg;
-            }, []) ?? []
-        );
+        const assets: { policyId: string; hex: string }[] = [];
+        for (let page = 1; ; page++) {
+            const rows = await this.fetchBlockfrost(`/assets/policy/${policyId}?count=100&page=${page}`);
+            if (!Array.isArray(rows)) throw new Error('Invalid Demeter policy assets response');
+            for (const { asset, quantity } of rows) {
+                if (!asset.startsWith(policyId) || !/^\d+$/.test(quantity)) throw new Error('Invalid Demeter policy asset');
+                const hex = asset.slice(policyId.length);
+                if (!hex.startsWith(AssetNameLabel.LBL_100) && quantity !== '0') assets.push({ policyId, hex });
+            }
+            if (rows.length < 100) return assets;
+        }
     }
 
     async getAssetUtxo(policyId: string, hex: string): Promise<ChainProviderAsset | null> {
@@ -213,8 +215,10 @@ export class Blockfrost implements ChainProvider {
     async getTxOutputConsumer(txHash: string, outputIndex: number): Promise<string | null> {
         const { outputs } = await this.getTxUtxos(txHash);
         const output = (outputs as (ChainProviderAsset & { consumed_by_tx?: string | null })[]).find((o) => o.output_index === outputIndex);
-        if (!output) throw providerNotFoundError('Blockfrost', `Output ${txHash}#${outputIndex}`);
-        return output.consumed_by_tx ?? null;
+        if (!output) throw providerNotFoundError('Demeter', `Output ${txHash}#${outputIndex}`);
+        if (output.consumed_by_tx === null) return null;
+        if (typeof output.consumed_by_tx !== 'string' || !output.consumed_by_tx) throw new Error('Demeter output lacks consumed_by_tx');
+        return output.consumed_by_tx;
     }
 
     async getAssetOnchainMetadata(policyId: string, hex: string): Promise<Record<string, unknown> | null> {
@@ -227,3 +231,6 @@ export class Blockfrost implements ChainProvider {
         }
     }
 }
+
+/** Compatibility name for the wire format; the hosted Blockfrost service is never contacted. */
+export { Demeter as Blockfrost };

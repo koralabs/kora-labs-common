@@ -4,7 +4,7 @@ import { HeaderReader, RateLimitedError, rateLimitWaitRemainingMs, recordRateLim
 // detection. Ported from the handle.me BFF (the mature implementation) into kora-labs-common so
 // every repo shares one hardened chain-access path. Uses the runtime's global `fetch` (Node 18+).
 
-export type ProviderName = 'Koios' | 'Blockfrost';
+export type ProviderName = 'Koios' | 'Demeter' | 'Blockfrost';
 
 type ProviderErrorPayload = {
     code?: string | number;
@@ -273,15 +273,8 @@ const messageLooksRetriable = (value: string): boolean =>
     RETRIABLE_MESSAGE_SNIPPETS.some((snippet) => value.includes(snippet));
 
 export const isRetriableError = (provider: ProviderName, error: any): boolean => {
-    const status = Number(
-        error?.status ??
-            error?.statusCode ??
-            error?.status_code ??
-            error?.koiosResponse?.status ??
-            error?.koiosResponse?.status_code ??
-            error?.blockfrostResponse?.status ??
-            error?.blockfrostResponse?.status_code
-    );
+    const payload = error?.[`${provider.toLowerCase()}Response`];
+    const status = Number(error?.status ?? error?.statusCode ?? error?.status_code ?? payload?.status ?? payload?.status_code);
     if (RETRIABLE_STATUS_CODES.has(status)) return true;
 
     const message = `${error?.message ?? ''} ${error?.cause?.message ?? ''}`.toLowerCase();
@@ -292,7 +285,6 @@ export const isRetriableError = (provider: ProviderName, error: any): boolean =>
     if (['und_err_socket', 'econnreset', 'etimedout', 'eai_again'].includes(code)) return true;
     if (['und_err_socket', 'econnreset', 'etimedout', 'eai_again'].includes(causeCode)) return true;
 
-    const payload = provider === 'Koios' ? error?.koiosResponse : error?.blockfrostResponse;
     const payloadMessage = `${payload?.message ?? payload?.error ?? ''}`.toLowerCase();
     if (messageLooksRetriable(payloadMessage)) return true;
 

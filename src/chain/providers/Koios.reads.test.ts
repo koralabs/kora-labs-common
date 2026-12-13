@@ -78,7 +78,7 @@ describe('Koios read paths', () => {
         ];
         expect(await koios().getAssets('pol')).toEqual([{ policyId: 'pol', hex: '000de140bb' }]);
         responses['/policy_asset_list'] = { error: 'x' };
-        expect(await koios().getAssets('pol')).toEqual([]);
+        await expect(koios().getAssets('pol')).rejects.toThrow(/policy_asset_list/);
     });
 
     it('getLatestTransactionForAsset returns the first tx hash or null', async () => {
@@ -103,26 +103,11 @@ describe('Koios read paths', () => {
         expect(await koios().getAssetDatum('pol', '00')).toBeNull();
     });
 
-    it('getAssetUtxo maps the output holding the asset, and is null when no tx or no holder', async () => {
-        responses['/asset_txs'] = [];
-        expect(await koios().getAssetUtxo('pol', '00')).toBeNull();
-        responses['/asset_txs'] = [{ tx_hash: 'h1' }];
-        responses['/tx_info'] = [
-            {
-                tx_hash: 'h1',
-                outputs: [
-                    { address: 'other', asset_list: [], value: '1', tx_index: 0 },
-                    {
-                        address: 'addr_holder',
-                        asset_list: [{ policy_id: 'pol', asset_name: '00', quantity: '1' }],
-                        value: '2000000',
-                        tx_index: 3,
-                        inline_datum: { bytes: 'D' },
-                        datum_hash: 'dh'
-                    }
-                ]
-            }
-        ];
+    it('getAssetUtxo maps only a proven live holder and rejects inconsistent data', async () => {
+        const live = { tx_hash: 'h1', address: 'addr_holder', is_spent: false,
+            asset_list: [{ policy_id: 'pol', asset_name: '00', quantity: '1' }], value: '2000000',
+            tx_index: 3, inline_datum: { bytes: 'D' }, datum_hash: 'dh' };
+        responses['/asset_utxos'] = [live];
         expect(await koios().getAssetUtxo('pol', '00')).toEqual({
             address: 'addr_holder',
             amount: [
@@ -134,7 +119,9 @@ describe('Koios read paths', () => {
             tx_hash: 'h1',
             data_hash: 'dh'
         });
-        responses['/tx_info'] = [{ tx_hash: 'h1', outputs: [{ address: 'o', asset_list: [], value: '1', tx_index: 0 }] }];
-        expect(await koios().getAssetUtxo('pol', '00')).toBeNull();
+        for (const bad of [{ ...live, is_spent: true }, { ...live, asset_list: [] }]) {
+            responses['/asset_utxos'] = [bad];
+            await expect(koios().getAssetUtxo('pol', '00')).rejects.toThrow(/invalid asset UTxO/);
+        }
     });
 });
