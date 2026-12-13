@@ -53,6 +53,8 @@
 - The flow is `signTx(txCbor, true)` → `mergeWitnessSet(txCbor, witnessSet)` → `submitTx`; `txHashFromCbor(signed) === txHashFromCbor(built)` proves byte-identity.
 
 ### Live CIP-30 Emulator Behaviour
+
+The shared Blockfrost GET helper honors a stated wait on HTTP 429 even when the body is plain text. Retry-After and other waits use the same process-wide admission state as JSON responses: a wait above the normal budget is exposed as `RateLimitedError` with `retryAfterMs` on the first call, and no later call can dispatch early. Short waits still follow the shared bounded wait policy. Submission behavior is unchanged.
 - Mirrors a real wallet: full paginated `getUtxos`, `getCollateral` → `null`, `signTx` returns only its own vkey witnesses (stake key only when required), and refuses non-canonical tx structure as hardware wallets / Eternl do.
 
 ### CBOR Conversion

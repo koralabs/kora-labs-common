@@ -24,6 +24,7 @@ const request = <T>(access: BlockfrostAccess, path: string, init: { method?: str
         method: init.method ?? 'GET',
         headers: { project_id: access.blockfrostApiKey, ...(init.contentType ? { 'Content-Type': init.contentType } : {}) },
         body: init.body,
+        honorNonJson429: (init.method ?? 'GET') === 'GET',
         fetcher: access.fetchFn as ProviderRequestOptions['fetcher']
     });
 

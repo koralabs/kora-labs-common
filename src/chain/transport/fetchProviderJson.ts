@@ -90,6 +90,8 @@ export interface ProviderRequestOptions {
     requestTimeoutMs?: number;
     /** Longest server-stated rate-limit wait to sit out in-process; longer waits throw RateLimitedError. */
     maxRateLimitWaitMs?: number;
+    /** Route an HTTP 429 with a stated wait through rate-limit handling even when its body is not JSON. */
+    honorNonJson429?: boolean;
     fetcher?: ProviderFetcher;
     /** Observe status and headers only after provider-level success. */
     onSuccessResponse?: (response: RateLimitResponse) => void;
@@ -380,6 +382,7 @@ export const fetchProviderJson = async <T>({
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     rateLimitKey = provider,
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
+    honorNonJson429 = false,
     fetcher = defaultFetch,
     onSuccessResponse
 }: ProviderRequestOptions): Promise<T> => {
@@ -402,7 +405,7 @@ export const fetchProviderJson = async <T>({
             const { response, statedWait } = observed;
             const { text: responseText, parsed, parseError } = observed.body;
 
-            if (parseError && responseText) {
+            if (parseError && responseText && !(honorNonJson429 && response.status === 429 && statedWait)) {
                 throw createProviderError({
                     provider,
                     status: response.status,
