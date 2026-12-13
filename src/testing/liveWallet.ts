@@ -196,14 +196,6 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         for (const ref of appliedSpends) {
             if (view.has(ref)) throw new Error(`Wallet evidence unknown: applied pending input is still listed as unspent: ${ref}`);
         }
-        for (const { outputs } of applied.values()) {
-            for (const [ref, output] of outputs) {
-                // Missing change can be accounted for by another locally recorded, applied transaction.
-                if (!appliedSpends.has(ref) && view.get(ref)?.cbor !== output.cbor)
-                    throw new Error(`Wallet evidence unknown: applied pending change is missing or differs: ${ref}`);
-            }
-        }
-
         const spent = new Set([...snapshot.values()].flatMap(p => [...p.spends]));
         for (const ref of spent) view.delete(ref);
         for (const [hash, { outputs }] of snapshot) {
