@@ -1,3 +1,4 @@
+import { RateLimitedError, UnknownRateLimitError } from '../transport/rateLimit';
 import {
     AccountAsset,
     AddressInfo,
@@ -18,6 +19,14 @@ export interface FailoverOptions {
     now?: () => number;
     /** Injectable RNG in [0,1) for deterministic start selection in tests. Defaults to Math.random. */
     random?: () => number;
+    /**
+     * Absence needs every provider's agreement. By default a 404 from any provider outranks the other
+     * providers' failures, so "one provider said 404, the other was throttled or down" reads as "not on
+     * chain". With `strictAbsence` a 404 is thrown only when EVERY consulted provider completed a 404; if any
+     * provider failed instead, that failure is thrown (a `RateLimitedError` with its stated wait is preferred,
+     * the longest wait if several) because the failed provider's answer is unknown. Success still wins.
+     */
+    strictAbsence?: boolean;
 }
 
 /**
@@ -32,6 +41,7 @@ export class ChainProviderFailover {
     private readonly cooldownMs: number;
     private readonly now: () => number;
     private readonly random: () => number;
+    private readonly strictAbsence: boolean;
 
     constructor(providers: ChainProvider[], options: FailoverOptions = {}) {
         this.providers = providers;
@@ -39,6 +49,7 @@ export class ChainProviderFailover {
         this.cooldownMs = options.unhealthyCooldownMs ?? 30_000;
         this.now = options.now ?? Date.now;
         this.random = options.random ?? Math.random;
+        this.strictAbsence = options.strictAbsence ?? false;
     }
 
     private isHealthy(index: number): boolean {
@@ -55,28 +66,40 @@ export class ChainProviderFailover {
         return (currentIndex + 1) % this.providers.length;
     }
 
-    private async getResponse<T>(
-        funcName: keyof ChainProvider,
-        args: any[],
-        currentIndex?: number,
-        runNum?: number,
-        notFound?: unknown
-    ): Promise<T> {
-        const num = runNum ?? 0;
-        const index = currentIndex ?? this.getStartIndex();
-        const chainProvider = this.providers[index];
+    private async getResponse<T>(funcName: keyof ChainProvider, args: any[], startIndex?: number): Promise<T> {
+        if (!this.providers.length) throw new Error('No chain providers configured');
+        const first = startIndex ?? this.getStartIndex();
+        let notFound: unknown;
+        const failures: unknown[] = [];
 
-        return await (chainProvider[funcName] as any)(...args).catch((error: any) => {
-            // A 404 is an answer ("not on chain (yet)"), not a provider failure: it still falls
-            // through, but without benching the provider, and it outranks another provider's outage.
-            const isNotFound = error?.status === 404;
-            // Mark the failed provider unhealthy for the cooldown window so it isn't chosen as the
-            // start provider again immediately; it remains a valid fallback.
-            if (this.cooldownMs > 0 && !isNotFound) this.unhealthyUntil[index] = this.now() + this.cooldownMs;
-            const answer = notFound ?? (isNotFound ? error : undefined);
-            if (num === this.providers.length - 1) throw answer ?? error;
-            return this.getResponse(funcName, args, this.getNextProviderIndex(index), num + 1, answer);
-        });
+        for (let num = 0; num < this.providers.length; num++) {
+            const index = (first + num) % this.providers.length;
+            try {
+                return await (this.providers[index][funcName] as any)(...args);
+            } catch (error: any) {
+                if (error instanceof UnknownRateLimitError) throw error;
+                // A 404 is an answer ("not on chain (yet)"), not a provider failure: it still falls
+                // through, but without benching the provider.
+                if (error?.status === 404) {
+                    notFound ??= error;
+                    continue;
+                }
+                // Mark the failed provider unhealthy for the cooldown window so it isn't chosen as the
+                // start provider again immediately; it remains a valid fallback.
+                if (this.cooldownMs > 0) this.unhealthyUntil[index] = this.now() + this.cooldownMs;
+                failures.push(error);
+            }
+        }
+
+        // Default: a 404 outranks another provider's outage. Strict: only unanimous 404s are absence.
+        if (notFound !== undefined && (!this.strictAbsence || failures.length === 0)) throw notFound;
+        throw this.strictAbsence ? this.mostActionableFailure(failures) : failures[failures.length - 1];
+    }
+
+    /** The wait the caller must honor beats an opaque failure; with several waits the longest, so no provider is called early. */
+    private mostActionableFailure(failures: unknown[]): unknown {
+        const waits = failures.filter((failure): failure is RateLimitedError => failure instanceof RateLimitedError);
+        return waits.length ? waits.reduce((a, b) => (b.retryAfterMs > a.retryAfterMs ? b : a)) : failures[failures.length - 1];
     }
 
     async getLatestTransactionForAsset(policyId: string, hex: string): Promise<string | null> {

@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { fetchProviderJson, fetchRateLimitedResponse, isRetriableError } from './fetchProviderJson';
-import { RateLimitedError, rateLimitWaitRemainingMs, recordRateLimit, resetRateLimits, statedWaitMs } from './rateLimit';
+import { RateLimitedError, UnknownRateLimitError, rateLimitWaitRemainingMs, recordRateLimit, resetRateLimits, statedWaitMs } from './rateLimit';
 
 const jsonResponse = (status: number, bodyText: string, ok = status >= 200 && status < 300, headers: Record<string, string> = {}) => ({
     ok,
@@ -169,17 +169,129 @@ describe('statedWaitMs', () => {
         ] }, now, 200)).toBeNull();
     });
 
-    // Invariant: error reset hints apply beyond429, but an available success window is not exhaustion.
-    // Negative control: the429-only applicability and missing alias each fail an exact duration below.
-    it('honors error reset hints and their alias without inventing successful exhaustion', () => {
+    // Invariant: named reset signals apply on success as well as error, even with quota remaining.
+    // Negative control: suppressing successful reset signals makes all three success assertions fail.
+    it('honors reset hints and aliases on both successful and error responses', () => {
         expect(statedWaitMs(headers({ 'x-ratelimit-reset-after': '5' }), undefined, now, 503)).toBe(5000);
         expect(statedWaitMs(headers({ 'ratelimit-reset-after': '7' }), undefined, now, 429)).toBe(7000);
-        expect(statedWaitMs(headers({ 'x-ratelimit-remaining': '5', 'x-ratelimit-reset-after': '120' }), undefined, now, 200)).toBeNull();
+        for (const name of ['x-ratelimit-reset-after', 'ratelimit-reset-after', 'ratelimit-reset']) {
+            expect(statedWaitMs(headers({ 'x-ratelimit-remaining': '5', [name]: '120' }), undefined, now, 200)).toBe(120_000);
+        }
+    });
+
+    // Invariant: large response arrays preserve their longest wait without exhausting the JS argument stack.
+    // Negative control: Math.max(...waits) throws on the 200,000 hints below.
+    it('parses a large list of supported body hints without spreading it into a function call', () => {
+        const body = Array.from({ length: 200_000 }, (_, index) => ({ retry_after: index === 199_999 ? 42 : 1 }));
+        expect(statedWaitMs(undefined, body, now, 429)).toBe(42_000);
     });
 });
 
 describe('response lifecycle regressions', () => {
     afterEach(() => { jest.restoreAllMocks(); resetRateLimits(); });
+
+    // Invariant: a success reset signal fences subsequent same-key dispatches even with remaining quota.
+    // Negative control: ignoring reset-after on 200 allows a second request to reach the provider.
+    it('holds a key after a successful response with a reset signal', async () => {
+        let calls = 0;
+        const request = () => fetchRateLimitedResponse({ rateLimitKey: 'success-reset', maxRateLimitWaitMs: 0, maxRps: 1000,
+            dispatch: async () => { calls++; return new Response('{}', { headers: { 'x-ratelimit-remaining': '5', 'ratelimit-reset-after': '120' } }); } });
+        expect((await request()).response.status).toBe(200);
+        await expect(request()).rejects.toBeInstanceOf(RateLimitedError);
+        expect(calls).toBe(1);
+    });
+
+    // Invariant: an unrepresentable provider wait never becomes an expiring or fabricated deadline.
+    // Negative control: treating overflowing numeric durations as no signal allows the second dispatch.
+    it.each([200, 429].flatMap(status => ['1e309', '9007199254740991', '9007199254740'].map(value => [status, value] as const)))(
+        'holds unrepresentable wait on status %s (%s) without redispatch', async (status, value) => {
+            let calls = 0;
+            const request = () => fetchRateLimitedResponse({ rateLimitKey: `overflow-${status}-${value}`, maxRateLimitWaitMs: 0, maxRps: 1000,
+                dispatch: async () => { calls++; return new Response('{}', { status, headers: { 'retry-after': value } }); } });
+            await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+            await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+            expect(calls).toBe(1);
+        }
+    );
+
+    // Invariant: a failed response body cannot hide an unrepresentable header wait on the first call.
+    // Negative control: returning the body error after recording the header resolves instead of rejecting.
+    it('reports an unrepresentable header even if the response body fails', async () => {
+        let calls = 0;
+        const request = () => fetchRateLimitedResponse({ rateLimitKey: 'overflow-body-fails', maxRps: 1000,
+            dispatch: async () => { calls++; return { status: 200, headers: new Headers({ 'retry-after': '1e309' }), text: async () => { throw new Error('body failed'); } }; } });
+        await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+        await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+        expect(calls).toBe(1);
+    });
+
+    // Invariant: an unrelated in-flight raw 200 remains readable after another response creates an unknown hold.
+    // Negative control: checking global unknown state at response completion rejects the already-dispatched 200.
+    it('preserves a valid already-dispatched raw response when another response overflows', async () => {
+        let release!: (response: Response) => void;
+        const pending = new Promise<Response>(resolve => { release = resolve; });
+        const first = fetchRateLimitedResponse({ rateLimitKey: 'overflow-concurrent', dispatch: () => pending });
+        await Promise.resolve();
+        await expect(fetchRateLimitedResponse({ rateLimitKey: 'overflow-concurrent',
+            dispatch: async () => new Response('{}', { headers: { 'retry-after': '1e309' } }) })).rejects.toBeInstanceOf(UnknownRateLimitError);
+        release(new Response('valid response'));
+        const result = await first;
+        expect(result.response.status).toBe(200);
+        expect(await result.response.text()).toBe('valid response');
+    });
+
+    // Invariant: an overflowing body hint dominates a shorter valid header wait.
+    // Negative control: ignoring body overflow leaves only the finite header hold and returns RateLimitedError.
+    it('keeps an unrepresentable body wait instead of the shorter header wait', async () => {
+        let calls = 0;
+        const request = () => fetchRateLimitedResponse({ rateLimitKey: 'overflow-body', maxRateLimitWaitMs: 0, maxRps: 1000,
+            dispatch: async () => { calls++; return new Response('{"retry_after":"1e309"}', { status: 429, headers: { 'retry-after': '5' } }); } });
+        await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+        await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+        expect(calls).toBe(1);
+    });
+
+    // Invariant: an opted-in bare 429 blocks the same key without inventing a retry deadline.
+    // Negative control: removing unknown-wait recording lets the second request reach the provider.
+    it('holds unknown 429s, including failed bodies, without changing the legacy default or other keys', async () => {
+        for (const bodyFails of [false, true]) {
+            const key = `unknown-${bodyFails}`;
+            let calls = 0;
+            const request = () => fetchRateLimitedResponse({ rateLimitKey: key, maxRps: 1000, holdUnknown429: true,
+                dispatch: async () => { calls++; return { status: 429, headers: new Headers(), text: async () => {
+                    if (bodyFails) throw new Error('body failed');
+                    return '{}';
+                } }; }
+            });
+            await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+            await expect(request()).rejects.toBeInstanceOf(UnknownRateLimitError);
+            expect(calls).toBe(1);
+            const other = await fetchRateLimitedResponse({ rateLimitKey: `${key}-other`, dispatch: async () => new Response('ok') });
+            expect(other.response.status).toBe(200);
+        }
+        const legacy = await fetchRateLimitedResponse({ rateLimitKey: 'legacy-bare', dispatch: async () => new Response('{}', {status: 429}) });
+        expect(legacy.response.status).toBe(429);
+        expect(rateLimitWaitRemainingMs('legacy-bare')).toBe(0);
+    });
+
+    // Invariant: a 429 body can provide the real wait while concurrent callers remain blocked until it is read.
+    // Negative control: omitting the pending gate lets the second request dispatch during the body read.
+    it('blocks concurrent dispatch while discovering a body-only delay, then honors that delay', async () => {
+        let resolveBody!: (text: string) => void;
+        let entered!: () => void;
+        const reading = new Promise<void>(resolve => { entered = resolve; });
+        const body = new Promise<string>(resolve => { resolveBody = resolve; });
+        let calls = 0;
+        const first = fetchRateLimitedResponse({rateLimitKey: 'body-unknown', holdUnknown429: true,
+            dispatch: async () => { calls++; return {status: 429, headers: new Headers(), text: async () => { entered(); return body; }}; }});
+        await reading;
+        await expect(fetchRateLimitedResponse({rateLimitKey: 'body-unknown', dispatch: async () => {calls++; return new Response('wrong');}})).rejects.toBeInstanceOf(UnknownRateLimitError);
+        resolveBody('{"retry_after":30}');
+        expect((await first).response.status).toBe(429);
+        expect(rateLimitWaitRemainingMs('body-unknown')).toBeGreaterThan(29_000);
+        await expect(fetchRateLimitedResponse({rateLimitKey: 'body-unknown', maxRateLimitWaitMs: 0, dispatch: async () => { calls++; return new Response('wrong'); }})).rejects.toBeInstanceOf(RateLimitedError);
+        expect(calls).toBe(1);
+    });
 
     // Invariant: relative body waits start at body receipt, independently of header receipt.
     // Negative control: the released single receivedAt anchor gives6000ms remaining instead of8000ms.

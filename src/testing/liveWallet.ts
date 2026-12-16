@@ -15,6 +15,7 @@
  */
 import { blake2b } from 'blakejs';
 import { bech32 } from 'bech32';
+import cbor from 'cbor';
 import { assertCanonicalCbor, txHashFromCbor } from '../tx';
 import { blockfrostGet, blockfrostSubmit, LiveNetwork } from './blockfrost';
 
@@ -45,6 +46,8 @@ export interface LiveSubmission {
 }
 
 export interface LiveWallet {
+    /** Payment addresses whose outputs this wallet includes in its UTxO view. */
+    readonly ownedAddresses: readonly string[];
     address: string;
     addressHex: string;
     rewardAddress: string;
@@ -126,6 +129,7 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
     const dRepId = bech32.encode('drep', bech32.toWords(Uint8Array.from([0x22, ...dRepKeyHash])), 128);
 
     const ownAddresses = new Set([address, enterpriseStakeAddress]);
+    const ownedAddresses = Object.freeze([...ownAddresses]);
 
     const submittedTxHashes: string[] = [];
     const submissions: LiveSubmission[] = [];
@@ -152,20 +156,21 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         return all;
     };
 
-    const utxoToCborHex = (u: BlockfrostUtxo): string => {
-        const coins = BigInt(u.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0');
-        const assets = new Map<never, bigint>();
-        for (const a of u.amount) if (a.unit !== 'lovelace') assets.set(a.unit as never, BigInt(a.quantity));
-        const output = {
-            address: u._sourceAddr ?? address,
-            value: { coins, ...(assets.size > 0 ? { assets } : {}) },
-            ...(u.inline_datum ? { datum: Serialization.PlutusData.fromCbor(u.inline_datum as never).toCore() } : {}),
-            ...(!u.inline_datum && u.data_hash ? { datumHash: u.data_hash } : {})
-        };
-        return new Serialization.TransactionUnspentOutput(
-            Serialization.TransactionInput.fromCore({ txId: u.tx_hash as never, index: u.output_index }),
-            Serialization.TransactionOutput.fromCore(output as never)
-        ).toCbor() as string;
+    const originalOutput = async (u: BlockfrostUtxo, parents: Map<string, InstanceType<typeof Serialization.Transaction>>) => {
+        if (!/^[0-9a-f]{64}$/.test(u.tx_hash) || !Number.isSafeInteger(u.output_index) || u.output_index < 0) throw new Error('Invalid wallet UTxO reference');
+        let parent = parents.get(u.tx_hash);
+        if (!parent) {
+            const response = await blockfrostGet<{ cbor: string }>(access, `/txs/${u.tx_hash}/cbor`);
+            if (!response || typeof response.cbor !== 'string' || !/^(?:[0-9a-f]{2})+$/i.test(response.cbor)) throw new Error('Wallet UTxO parent CBOR unavailable');
+            cbor.decodeFirstSync(Buffer.from(response.cbor, 'hex'));
+            parent = Serialization.Transaction.fromCbor(response.cbor as never);
+            if (txHashFromCbor(response.cbor) !== u.tx_hash || parent.getId() !== u.tx_hash) throw new Error('Wallet UTxO parent identity mismatch');
+            parents.set(u.tx_hash, parent);
+        }
+        const outputs = parent.body().outputs();
+        const output = parent.isValid() ? outputs[u.output_index] : u.output_index === outputs.length ? parent.body().collateralReturn() : undefined;
+        if (!output || output.address().toBech32() !== u._sourceAddr) throw new Error('Wallet UTxO parent output mismatch');
+        return output;
     };
 
     /** A pending tx that is now in a block leaves the overlay: chain truth takes over. */
@@ -187,10 +192,13 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         const chainUtxos = [...(await fetchAddressUtxos(address)), ...(await fetchAddressUtxos(enterpriseStakeAddress))];
         const spent = new Set([...pending.values()].flatMap((p) => [...p.spends]));
         const view = new Map<string, OwnUtxo>();
+        const parents = new Map<string, InstanceType<typeof Serialization.Transaction>>();
         for (const u of chainUtxos) {
             const ref = `${u.tx_hash}#${u.output_index}`;
             if (spent.has(ref)) continue;
-            view.set(ref, { cbor: utxoToCborHex(u), address: u._sourceAddr ?? address, lovelace: BigInt(u.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0') });
+            const output = await originalOutput(u, parents);
+            const cbor = new Serialization.TransactionUnspentOutput(Serialization.TransactionInput.fromCore({ txId: u.tx_hash as never, index: u.output_index }), output).toCbor() as string;
+            view.set(ref, { cbor, address: output.address().toBech32(), lovelace: output.amount().coin() });
         }
         for (const p of pending.values()) {
             for (const [ref, out] of p.outputs) if (!spent.has(ref)) view.set(ref, out);
@@ -252,16 +260,19 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
     };
 
     const submitTx = async (signedTxCbor: string): Promise<string> => {
+        if (typeof signedTxCbor !== 'string' || !/^(?:[0-9a-f]{2})+$/i.test(signedTxCbor)) throw new Error('Invalid signed transaction CBOR');
+        cbor.decodeFirstSync(Buffer.from(signedTxCbor, 'hex'));
+        const expected = txHashFromCbor(signedTxCbor);
+        if (Serialization.Transaction.fromCbor(signedTxCbor as never).getId() !== expected) throw new Error('Signed transaction identity mismatch');
         if (config.submitDumpDir) {
             const fs = await import('node:fs');
             const path = await import('node:path');
             fs.mkdirSync(config.submitDumpDir, { recursive: true });
             fs.writeFileSync(path.join(config.submitDumpDir, `submit-${Date.now()}.cbor.hex`), signedTxCbor);
         }
-        // Transient failures (5xx) are retried by the transport; rate limits wait exactly the stated
-        // time; any other 4xx is a real ledger rejection and surfaces with Blockfrost's reason.
+        // A failed or lost acknowledgement is ambiguous: the submit transport does not replay it.
+        // Stated rate-limit waits are still recorded for subsequent requests.
         const hash = await blockfrostSubmit(access, signedTxCbor);
-        const expected = txHashFromCbor(signedTxCbor);
         if (hash !== expected) throw new Error(`Submit returned ${hash} for tx ${expected}`);
         trackSubmitted(hash, signedTxCbor);
         return hash;
@@ -329,7 +340,8 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         }
     };
 
-    return {
+    const wallet: LiveWallet = {
+        ownedAddresses,
         address,
         addressHex,
         rewardAddress,
@@ -344,5 +356,7 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         pendingTxHashes: () => [...pending.keys()],
         countUtxos: async () => [...(await ownUtxos()).values()].filter((u) => u.address === address).length
     };
+    Object.defineProperty(wallet, 'ownedAddresses', { writable: false, configurable: false });
+    return wallet;
 };
 

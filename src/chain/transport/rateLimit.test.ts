@@ -161,9 +161,11 @@ describe('shared live harness provider waits', () => {
         expect(calls).toBe(1);
     });
 
-    it('does not invent exhaustion from available successful reset headers', async () => {
+    // Invariant: a successful response's stated reset holds the key even if quota remains.
+    // Negative control: ignoring successful reset hints leaves the remaining hold at zero.
+    it('honors successful reset headers even when quota remains', async () => {
         const fetcher = async () => jsonResponse(200, '{"ok":true}', { 'x-ratelimit-remaining': '5', 'x-ratelimit-reset-after': '120' });
         expect(await fetchProviderJson({ provider: 'Blockfrost', url: 'https://offline', rateLimitKey: 'available', maxRps: 1000, fetcher })).toEqual({ ok: true });
-        expect(rateLimitWaitRemainingMs('available')).toBe(0);
+        expect(rateLimitWaitRemainingMs('available')).toBeGreaterThanOrEqual(119_000);
     });
 });

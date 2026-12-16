@@ -149,6 +149,33 @@ describe('BlockfrostTxClient writes', () => {
         await expect(faulty.evaluateTx('84a0')).rejects.toThrow(/boom/);
     });
 
+    it('does not replay submit after a stated 429 and honors the wait for later requests', async () => {
+        const calls: { url: string; at: number; body?: string | Uint8Array }[] = [];
+        const client = new BlockfrostTxClient({ network: 'Preview', blockfrostApiKey: 'key', fetcher: async (url, init) => {
+            calls.push({ url, at: Date.now(), body: init?.body });
+            if (url.endsWith('/tx/submit')) return { ...respond(429, { status_code: 429, error: 'limited' }), headers: { get: (key: string) => key.toLowerCase() === 'retry-after' ? '1' : null } };
+            return respond(200, { slot: 42, time: 1, hash: 'tip', height: 2 });
+        } });
+        await expect(client.submitTx('84a1')).rejects.toThrow('429');
+        expect(calls).toHaveLength(1);
+        expect(Buffer.from(calls[0].body as Uint8Array).toString('hex')).toBe('84a1');
+        expect((await client.getLatestBlock()).slot).toBe(42);
+        expect(calls).toHaveLength(2);
+        expect(calls[1].at - calls[0].at).toBeGreaterThanOrEqual(1000);
+    }, 10000);
+
+    it('continues to retry evaluation after its stated 429 wait', async () => {
+        const at: number[] = [];
+        const client = new BlockfrostTxClient({ network: 'Preview', blockfrostApiKey: 'key', fetcher: async () => {
+            at.push(Date.now());
+            if (at.length === 1) return { ...respond(429, { status_code: 429, error: 'limited' }), headers: { get: (key: string) => key.toLowerCase() === 'retry-after' ? '1' : null } };
+            return respond(200, { result: { EvaluationResult: { 'spend:0': { memory: 3, steps: 4 } } } });
+        } });
+        expect([...await client.evaluateTx('84a0')]).toEqual([['spend:0', { memory: 3, steps: 4 }]]);
+        expect(at).toHaveLength(2);
+        expect(at[1] - at[0]).toBeGreaterThanOrEqual(1000);
+    }, 10000);
+
     it('submitTx posts the raw CBOR bytes once (no blind retry on a 5xx) and returns the tx hash', async () => {
         const ok = clientWith({ 'tx/submit': { body: TX } });
         expect(await ok.client.submitTx('84a1')).toBe(TX);

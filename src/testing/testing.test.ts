@@ -1,8 +1,10 @@
 import { Cardano, Serialization } from '@cardano-sdk/core';
 import * as Crypto from '@cardano-sdk/crypto';
 import vm from 'node:vm';
-import { resetRateLimits } from '../chain/transport/rateLimit';
+import { fetchProviderJson } from '../chain/transport/fetchProviderJson';
+import { rateLimitWaitRemainingMs, resetRateLimits } from '../chain/transport/rateLimit';
 import { mergeWitnessSet, txHashFromCbor } from '../tx';
+import { parseUtxo } from '../wallet';
 import { buildCip30InitScript, createBridgeHandler, installLiveCip30Wallet } from './installWallet';
 import { createLiveWallet, LiveWallet } from './liveWallet';
 import { assertAdaTransfer, assertCip68Label, hexOf, LBL_100, LBL_222, waitForTxConfirmation } from './onChain';
@@ -46,6 +48,144 @@ const unsignedTx = (requiredSigners: string[] = []) =>
 const inputOwnedBy = (address: string): Route => (url) =>
     url.includes('/txs/') && url.endsWith('/utxos') ? { status: 200, body: { outputs: [{ address, output_index: 0 }] } } : undefined;
 
+describe('single physical wallet submission', () => {
+    afterEach(() => resetRateLimits());
+
+    it.each(['lost acknowledgement', '503', '429', 'wrong hash'] as const)('does not replay after %s and preserves rate observations', async (failure) => {
+        let posts = 0;
+        const sent: string[] = [];
+        const tx = unsignedTx();
+        const fetchFn = (async (_input: string | URL | Request, init?: RequestInit) => {
+            posts++;
+            sent.push(Buffer.from(init?.body as Uint8Array).toString('hex'));
+            if (posts > 1) return new Response(JSON.stringify(txHashFromCbor(tx)), { status: 200 });
+            if (failure === 'lost acknowledgement') throw new Error('fetch failed');
+            if (failure === '503') return new Response(JSON.stringify({ status_code: 503, error: 'Unavailable' }), { status: 503 });
+            if (failure === 'wrong hash') return new Response(JSON.stringify('f'.repeat(64)), { status: 200 });
+            return new Response(JSON.stringify({ status_code: 429, error: 'Limited' }), { status: 429, headers: { 'Retry-After': '5' } });
+        }) as typeof fetch;
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn });
+        await expect(wallet.call('submitTx', tx)).rejects.toThrow();
+        expect(posts).toBe(1);
+        expect(sent).toEqual([tx]);
+        expect(wallet.submittedTxHashes).toEqual([]);
+        expect(wallet.pendingTxHashes()).toEqual([]);
+        if (failure === '429') {
+            expect(rateLimitWaitRemainingMs('Blockfrost')).toBeGreaterThan(0);
+            await expect(fetchProviderJson({ provider: 'Blockfrost', url: 'https://example.invalid', maxRateLimitWaitMs: 0, fetcher: fetchFn as never })).rejects.toThrow();
+            expect(posts).toBe(1);
+        }
+    }, 15000);
+
+    it('accepts uppercase hexadecimal while submitting the same transaction bytes', async () => {
+        const tx = unsignedTx();
+        const sent: string[] = [];
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch((_url, init) => {
+            sent.push(Buffer.from(init!.body as Uint8Array).toString('hex'));
+            return { status: 200, body: `"${txHashFromCbor(tx)}"` };
+        }) });
+        await expect(wallet.call('submitTx', tx.toUpperCase())).resolves.toBe(txHashFromCbor(tx));
+        expect(sent).toEqual([tx]);
+    });
+
+    it.each(['zz', unsignedTx().slice(0, -4), `${unsignedTx()}00`])('rejects malformed signed CBOR before sending it', async (tx) => {
+        let posts = 0;
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => { posts++; return undefined; }) });
+        await expect(wallet.call('submitTx', tx)).rejects.toThrow();
+        expect(posts).toBe(0);
+        expect(wallet.pendingTxHashes()).toEqual([]);
+    });
+});
+
+describe('confirmed wallet output provenance', () => {
+    afterEach(() => resetRateLimits());
+    const originalOutput = (addressHex: string, script: string) => `a40058${(addressHex.length / 2).toString(16)}${addressHex}011b00000000001e8480028201d818410003${script}`;
+    const parentWith = (...outputs: string[]) => {
+        const body = `a30081825820${'11'.repeat(32)}0001${(0x80 + outputs.length).toString(16)}${outputs.join('')}0200`;
+        const cbor = `84${body}a0f5f6`;
+        return { cbor, id: Serialization.Transaction.fromCbor(cbor as never).getId() as string };
+    };
+    const native = `d818582282008200581c${'22'.repeat(28)}`;
+    const plutus = 'd81846820143010203';
+
+    it('returns original datum and native/Plutus reference script bytes, fetching one shared parent', async () => {
+        const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
+        const outputs = [native, plutus, 'd81846820243010203', 'd81846820343010203'].map((script) => originalOutput(probe.addressHex, script));
+        const parent = parentWith(...outputs); const calls: string[] = [];
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch((url) => {
+            if (url.includes(`${probe.address}/utxos`)) return { status: 200, body: outputs.map((_, i) => utxo(parent.id, i, 2_000_000)) };
+            if (url.endsWith(`/txs/${parent.id}/cbor`)) return { status: 200, body: { cbor: parent.cbor } };
+            return undefined;
+        }, calls) });
+        const observed = (await wallet.call('getUtxos')) as string[];
+        expect(observed.map((cbor) => Serialization.TransactionUnspentOutput.fromCbor(cbor as never).output().toCbor())).toEqual(outputs);
+        for (const [index, cbor] of observed.entries()) {
+            const output = Serialization.TransactionUnspentOutput.fromCbor(cbor as never).output().toCore();
+            expect(output.datum).toBeDefined();
+            expect(output.scriptReference).toBeDefined();
+            expect(parseUtxo(cbor)).toEqual({ cbor, id: `${parent.id}#${index}`, lovelace: BigInt(2_000_000), assets: [] });
+        }
+        expect(calls.filter((call) => call.endsWith(`/txs/${parent.id}/cbor`))).toHaveLength(1);
+        await wallet.call('getUtxos');
+        expect(calls.filter((call) => call.endsWith(`/txs/${parent.id}/cbor`))).toHaveLength(2);
+    });
+
+    it('uses the collateral return, not ordinary outputs, for a reported invalid transaction', async () => {
+        const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
+        const output = { address: Cardano.PaymentAddress(probe.address), value: { coins: BigInt(2_000_000) } };
+        const parentCbor = Serialization.Transaction.fromCore({
+            id: '0'.repeat(64), body: { inputs: [{ txId: 'a'.repeat(64), index: 0 }], outputs: [output], collateralReturn: output, fee: BigInt(0) },
+            witness: { signatures: new Map() }, isValid: false
+        } as unknown as Cardano.Tx).toCbor() as string;
+        const id = txHashFromCbor(parentCbor);
+        let index = 1;
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch((url) => {
+            if (url.includes(`${probe.address}/utxos`)) return { status: 200, body: [utxo(id, index, 2_000_000)] };
+            if (url.endsWith(`/txs/${id}/cbor`)) return { status: 200, body: { cbor: parentCbor } };
+            return undefined;
+        }) });
+        const [result] = await wallet.call('getUtxos') as string[];
+        expect(Serialization.TransactionUnspentOutput.fromCbor(result as never).toCore()[0]).toEqual({ txId: id, index: 1 });
+        index = 0;
+        await expect(wallet.call('getUtxos')).rejects.toThrow('parent output mismatch');
+    });
+
+    it('honors a stated rate limit while fetching a parent', async () => {
+        const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
+        const parent = parentWith(originalOutput(probe.addressHex, native));
+        const requests: number[] = [];
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch((url) => {
+            if (url.includes(`${probe.address}/utxos`)) return { status: 200, body: [utxo(parent.id, 0, 2_000_000)] };
+            if (url.endsWith(`/txs/${parent.id}/cbor`)) {
+                requests.push(Date.now());
+                return requests.length === 1 ? { status: 429, body: { error: 'limited' }, headers: { 'Retry-After': '1' } } : { status: 200, body: { cbor: parent.cbor } };
+            }
+            return undefined;
+        }) });
+        const [result] = await wallet.call('getUtxos') as string[];
+        expect(Serialization.TransactionUnspentOutput.fromCbor(result as never).output().toCbor()).toBe(originalOutput(probe.addressHex, native));
+        expect(requests).toHaveLength(2);
+        expect(requests[1] - requests[0]).toBeGreaterThanOrEqual(1000);
+    }, 10000);
+
+    it.each(['missing', 'provider error', 'truncated', 'trailing bytes', 'wrong body', 'bad index', 'wrong address'] as const)('rejects %s rather than inventing an output', async (failure) => {
+        const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
+        const otherHex = Cardano.Address.fromBech32(CIP19_ENTERPRISE_ADDRESS).toBytes();
+        const parent = parentWith(originalOutput(failure === 'wrong address' ? otherHex : probe.addressHex, native));
+        const wrong = parentWith(originalOutput(probe.addressHex, plutus));
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch((url) => {
+            if (url.includes(`${probe.address}/utxos`)) return { status: 200, body: [utxo(parent.id, failure === 'bad index' ? 1 : 0, 2_000_000)] };
+            if (url.endsWith(`/txs/${parent.id}/cbor`)) {
+                if (failure === 'missing') return undefined;
+                if (failure === 'provider error') return { status: 400, body: { error: 'bad request' } };
+                return { status: 200, body: { cbor: failure === 'truncated' ? parent.cbor.slice(0, -4) : failure === 'trailing bytes' ? `${parent.cbor}00` : failure === 'wrong body' ? wrong.cbor : parent.cbor } };
+            }
+            return undefined;
+        }) });
+        await expect(wallet.call('getUtxos')).rejects.toThrow();
+    });
+});
+
 describe('createLiveWallet', () => {
     it('derives the CIP-19 reference payment key and a base address bound to its own stake key', async () => {
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
@@ -57,6 +197,11 @@ describe('createLiveWallet', () => {
         expect(Cardano.Address.fromBech32(wallet.rewardAddress).asReward()!.getPaymentCredential().hash).toBe(wallet.stakeKeyHash);
         expect(wallet.stakeKeyHash).not.toBe(wallet.paymentKeyHash);
         expect(wallet.networkId).toBe(0);
+        const stakeEnterprise = Cardano.EnterpriseAddress.fromCredentials(wallet.networkId, { type: Cardano.CredentialType.KeyHash, hash: wallet.stakeKeyHash as never }).toAddress().toBech32();
+        expect(wallet.ownedAddresses).toEqual([wallet.address, stakeEnterprise]);
+        expect(Object.isFrozen(wallet.ownedAddresses)).toBe(true);
+        expect(Reflect.set(wallet, 'ownedAddresses', [wallet.address])).toBe(false);
+        expect(wallet.ownedAddresses).toEqual([wallet.address, stakeEnterprise]);
         expect(await wallet.call('getChangeAddress')).toBe(Cardano.Address.fromBech32(wallet.address).toBytes());
     });
 
@@ -69,20 +214,31 @@ describe('createLiveWallet', () => {
     it('returns the full paginated UTxO set from base and enterprise-stake addresses', async () => {
         const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
         const baseAddress = probe.address;
-        const firstPage = Array.from({ length: 100 }, (_, i) => utxo('b'.repeat(64), i, 1_000_000 + i));
+        const enterpriseAddress = Cardano.EnterpriseAddress.fromCredentials(probe.networkId, { type: Cardano.CredentialType.KeyHash, hash: probe.stakeKeyHash as never }).toAddress().toBech32();
+        const parent1 = payTx([`${'b'.repeat(64)}#0`], Array.from({ length: 100 }, (_, i) => [baseAddress, 1_000_000 + i]));
+        const parent2 = payTx([`${'c'.repeat(64)}#0`], [[baseAddress, 5_000_000]]);
+        const parent3 = payTx([`${'d'.repeat(64)}#0`], [[enterpriseAddress, 6_000_000]]);
+        const id1 = txHashFromCbor(parent1), id2 = txHashFromCbor(parent2), id3 = txHashFromCbor(parent3);
+        const firstPage = Array.from({ length: 100 }, (_, i) => utxo(id1, i, 1_000_000 + i));
         const calls: string[] = [];
         const route: Route = (url) => {
             if (url.includes(`${baseAddress}/utxos`) && url.includes('page=1')) return { status: 200, body: firstPage };
-            if (url.includes(`${baseAddress}/utxos`) && url.includes('page=2')) return { status: 200, body: [utxo('c'.repeat(64), 0, 5_000_000)] };
-            return undefined; // enterprise-stake address never used -> 404 -> empty
+            if (url.includes(`${baseAddress}/utxos`) && url.includes('page=2')) return { status: 200, body: [utxo(id2, 0, 5_000_000)] };
+            if (url.includes(`${enterpriseAddress}/utxos`)) return { status: 200, body: [utxo(id3, 0, 6_000_000)] };
+            if (url.endsWith(`/txs/${id1}/cbor`)) return { status: 200, body: { cbor: parent1 } };
+            if (url.endsWith(`/txs/${id2}/cbor`)) return { status: 200, body: { cbor: parent2 } };
+            if (url.endsWith(`/txs/${id3}/cbor`)) return { status: 200, body: { cbor: parent3 } };
+            return undefined;
         };
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(route, calls) });
         const utxos = (await wallet.call('getUtxos')) as string[];
-        expect(utxos).toHaveLength(101);
+        expect(utxos).toHaveLength(102);
         const last = Serialization.TransactionUnspentOutput.fromCbor(utxos[100] as never).toCore();
-        expect(last[0]).toEqual({ txId: 'c'.repeat(64), index: 0 });
+        expect(last[0]).toEqual({ txId: id2, index: 0 });
         expect(last[1].value.coins).toBe(BigInt(5_000_000));
         expect(last[1].address).toBe(baseAddress);
+        const addresses = new Set(utxos.map((cbor) => Serialization.TransactionUnspentOutput.fromCbor(cbor as never).output().address().toBech32()));
+        expect(addresses).toEqual(new Set(wallet.ownedAddresses));
         expect(calls.filter((c) => c.includes(baseAddress))).toHaveLength(2);
     });
 
@@ -122,13 +278,13 @@ describe('createLiveWallet', () => {
         await expect(wallet.call('signTx', reordered)).rejects.toThrow('CBOR is not canonical');
     });
 
-    it('submits to Blockfrost, retries transient errors, and surfaces permanent rejections', async () => {
+    it('submits to Blockfrost and surfaces permanent rejections', async () => {
         let attempts = 0;
         const txId = txHashFromCbor(unsignedTx());
-        const flaky: Route = (url) => (url.endsWith('/tx/submit') ? (++attempts === 1 ? { status: 503, body: 'busy' } : { status: 200, body: `"${txId}"` }) : undefined);
-        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(flaky) });
+        const accepting: Route = (url) => (url.endsWith('/tx/submit') ? (attempts++, { status: 200, body: `"${txId}"` }) : undefined);
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(accepting) });
         await expect(wallet.call('submitTx', unsignedTx())).resolves.toBe(txId);
-        expect(attempts).toBe(2);
+        expect(attempts).toBe(1);
         expect(wallet.submittedTxHashes).toEqual([txId]);
 
         const rejecting = await createLiveWallet({
@@ -156,9 +312,13 @@ describe('createLiveWallet', () => {
 const fakeChain = () => {
     const utxosByAddress = new Map<string, ReturnType<typeof utxo>[]>();
     const inBlock = new Set<string>();
+    const parents = new Map<string, string>();
+    const register = (cbor: string) => { const id = txHashFromCbor(cbor); parents.set(id, cbor); return id; };
     const calls: string[] = [];
     const route: Route = (url, init) => {
-        if (url.endsWith('/tx/submit')) return { status: 200, body: `"${txHashFromCbor(Buffer.from(init!.body as Uint8Array).toString('hex'))}"` };
+        if (url.endsWith('/tx/submit')) return { status: 200, body: `"${register(Buffer.from(init!.body as Uint8Array).toString('hex'))}"` };
+        const parentId = url.match(/\/txs\/([0-9a-f]{64})\/cbor$/)?.[1];
+        if (parentId && parents.has(parentId)) return { status: 200, body: { cbor: parents.get(parentId) } };
         const addr = url.match(/\/addresses\/([^/]+)\/utxos\?/)?.[1];
         if (addr) return utxosByAddress.get(addr)?.length ? { status: 200, body: utxosByAddress.get(addr) } : undefined;
         const tx = url.match(/\/txs\/([0-9a-f]{64})$/)?.[1];
@@ -166,7 +326,7 @@ const fakeChain = () => {
         return undefined;
     };
     const set = (address: string, ...entries: ReturnType<typeof utxo>[]) => utxosByAddress.set(address, entries);
-    return { set, inBlock, calls, fetchFn: fakeFetch(route, calls) };
+    return { set, register, inBlock, calls, fetchFn: fakeFetch(route, calls) };
 };
 
 const OTHER = CIP19_ENTERPRISE_ADDRESS;
@@ -194,13 +354,14 @@ const witnessKeyHashes = (witnessSetCbor: string) =>
         .sort();
 
 describe('createLiveWallet chains like a real wallet', () => {
-    const A = 'a1'.repeat(32);
-    const B = 'b2'.repeat(32);
+    const funding = (address: string, amount: number, input: string) => payTx([`${input.repeat(64)}#0`], [[address, amount]]);
     afterEach(() => resetRateLimits());
 
     it('hands out its own unconfirmed change and hides the inputs it spent, until the tx is in a block', async () => {
         const chain = fakeChain();
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: chain.fetchFn });
+        const A = chain.register(funding(wallet.address, 10_000_000, 'a'));
+        const B = chain.register(funding(wallet.address, 3_000_000, 'b'));
         chain.set(wallet.address, utxo(A, 0, 10_000_000), utxo(B, 0, 3_000_000));
 
         const t1Cbor = payTx([`${A}#0`], [[OTHER, 2_000_000], [wallet.address, 7_830_000]]);
@@ -218,6 +379,7 @@ describe('createLiveWallet chains like a real wallet', () => {
         ]);
         expect(refsOf((await wallet.call('getUtxos')) as string[])).toEqual([`${B}#0=3000000`, `${t2}#1=5660000`].sort());
         expect(wallet.pendingTxHashes()).toEqual([t1, t2]);
+        expect(chain.calls.filter((c) => c.endsWith(`/txs/${t1}/cbor`) || c.endsWith(`/txs/${t2}/cbor`))).toEqual([]);
 
         // t1 lands: its change is on chain but still spent by pending t2.
         chain.inBlock.add(t1);
@@ -233,11 +395,29 @@ describe('createLiveWallet chains like a real wallet', () => {
         expect(await wallet.countUtxos()).toBe(1);
         // The wallet never asked a provider about its own chained inputs.
         expect(chain.calls.filter((c) => /\/txs\/[0-9a-f]+\/utxos/.test(c))).toEqual([]);
-    });
+    }, 15000);
+
+    it('preserves exact script-bearing unconfirmed change when a chained transaction spends it', async () => {
+        const chain = fakeChain();
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: chain.fetchFn });
+        const output = `a40058${(wallet.addressHex.length / 2).toString(16)}${wallet.addressHex}011b00000000001e8480028201d818410003d81846820243010203`;
+        const parentCbor = `84a30081825820${'a'.repeat(64)}000181${output}0200a0f5f6`;
+        const parentId = await wallet.call('submitTx', parentCbor) as string;
+        const [change] = await wallet.call('getUtxos') as string[];
+        expect(Serialization.TransactionUnspentOutput.fromCbor(change as never).output().toCbor()).toBe(output);
+        expect(parseUtxo(change)).toEqual({ cbor: change, id: `${parentId}#0`, lovelace: BigInt(2_000_000), assets: [] });
+        expect(chain.calls.filter((call) => call.endsWith(`/txs/${parentId}/cbor`))).toEqual([]);
+        const childId = await wallet.call('submitTx', payTx([`${parentId}#0`], [[wallet.address, 1_800_000]])) as string;
+        expect(wallet.submissions.map((submission) => [submission.txHash, submission.chainedInputs])).toEqual([[parentId, []], [childId, [`${parentId}#0`]]]);
+        expect(refsOf(await wallet.call('getUtxos') as string[])).toEqual([`${childId}#0=1800000`]);
+        expect(chain.calls.filter((call) => call.endsWith(`/txs/${parentId}/cbor`) || call.endsWith(`/txs/${childId}/cbor`))).toEqual([]);
+    }, 15000);
 
     it('only its own outputs join the view, and a rejected submission changes nothing', async () => {
         const chain = fakeChain();
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: chain.fetchFn });
+        const parent = funding(wallet.address, 10_000_000, 'a');
+        const A = chain.register(parent);
         chain.set(wallet.address, utxo(A, 0, 10_000_000));
         const t1 = (await wallet.call('submitTx', payTx([`${A}#0`], [[OTHER, 9_830_000]]))) as string;
         expect(await wallet.call('getUtxos')).toEqual([]);
@@ -250,6 +430,8 @@ describe('createLiveWallet chains like a real wallet', () => {
             fetchFn: fakeFetch((url) =>
                 url.endsWith('/tx/submit')
                     ? { status: 400, body: { status_code: 400, error: 'Bad Request', message: 'BadInputsUTxO' } }
+                    : url.endsWith(`/txs/${A}/cbor`)
+                      ? { status: 200, body: { cbor: parent } }
                     : url.includes(`${wallet.address}/utxos`)
                       ? { status: 200, body: [utxo(A, 0, 10_000_000)] }
                       : undefined
@@ -266,9 +448,12 @@ describe('createLiveWallet chains like a real wallet', () => {
         const stakeKeyAddress = Cardano.EnterpriseAddress.fromCredentials(0, { type: Cardano.CredentialType.KeyHash, hash: wallet.stakeKeyHash as never })
             .toAddress()
             .toBech32();
+        const A = chain.register(funding(wallet.address, 10_000_000, 'a'));
         chain.set(wallet.address, utxo(A, 0, 10_000_000));
         const t1 = (await wallet.call('submitTx', payTx([`${A}#0`], [[stakeKeyAddress, 5_000_000], [wallet.address, 4_830_000]]))) as string;
-        expect(refsOf((await wallet.call('getUtxos')) as string[])).toEqual([`${t1}#0=5000000`, `${t1}#1=4830000`].sort());
+        const owned = (await wallet.call('getUtxos')) as string[];
+        expect(refsOf(owned)).toEqual([`${t1}#0=5000000`, `${t1}#1=4830000`].sort());
+        expect(owned.map((cbor) => Serialization.TransactionUnspentOutput.fromCbor(cbor as never).output().address().toBech32()).sort()).toEqual([...wallet.ownedAddresses].sort());
 
         const spendsStakeOutput = (await wallet.call('signTx', payTx([`${t1}#0`], [[OTHER, 4_800_000]]))) as string;
         expect(witnessKeyHashes(spendsStakeOutput)).toEqual([wallet.paymentKeyHash, wallet.stakeKeyHash].sort());
@@ -280,11 +465,14 @@ describe('createLiveWallet chains like a real wallet', () => {
     it('waits out a stated rate limit before calling Blockfrost again, and stops when none is stated', async () => {
         const probe = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(() => undefined) });
         const at: number[] = [];
+        const parent = funding(probe.address, 10_000_000, 'a');
+        const A = txHashFromCbor(parent);
         const limited = await createLiveWallet({
             mnemonic: MNEMONIC,
             network: 'preview',
             blockfrostApiKey: 'k',
             fetchFn: fakeFetch((url) => {
+                if (url.endsWith(`/txs/${A}/cbor`)) return { status: 200, body: { cbor: parent } };
                 if (!url.includes(`${probe.address}/utxos`)) return undefined;
                 at.push(Date.now());
                 return at.length === 1

@@ -8,3 +8,5 @@ export * from './installWallet';
 export * from './readOnlyGuard';
 export * from './onChain';
 export * from './walletControls';
+export * from './attemptAuthority';
+export * from './guardedLiveWallet';

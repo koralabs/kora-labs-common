@@ -113,13 +113,14 @@ export class BlockfrostTxClient {
         this.host = `https://cardano-${config.network.toLowerCase()}.blockfrost.io/api/v0`;
     }
 
-    private request<T>(path: string, init: { method?: string; body?: string | Uint8Array; contentType?: string } = {}): Promise<T> {
+    private request<T>(path: string, init: { method?: string; body?: string | Uint8Array; contentType?: string; retryRateLimited?: boolean } = {}): Promise<T> {
         return fetchProviderJson<T>({
             provider: 'Blockfrost',
             url: `${this.host}/${path.replace(/^\//, '')}`,
             method: init.method ?? 'GET',
             headers: { project_id: this.config.blockfrostApiKey, 'Content-Type': init.contentType ?? 'application/json' },
             body: init.body,
+            retryRateLimited: init.retryRateLimited,
             fetcher: this.config.fetcher,
             // Submission/evaluation are not idempotent-safe to blind-retry on 5xx; rate limits are still honored.
             ...(init.method === 'POST' ? { maxRetries: 0 } : {})
@@ -232,6 +233,6 @@ export class BlockfrostTxClient {
 
     /** Submit a signed tx; returns its hash. */
     submitTx(cbor: string): Promise<string> {
-        return this.request<string>('tx/submit', { method: 'POST', body: Buffer.from(cbor, 'hex'), contentType: 'application/cbor' });
+        return this.request<string>('tx/submit', { method: 'POST', body: Buffer.from(cbor, 'hex'), contentType: 'application/cbor', retryRateLimited: false });
     }
 }

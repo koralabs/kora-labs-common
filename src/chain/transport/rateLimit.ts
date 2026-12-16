@@ -13,7 +13,27 @@ export class RateLimitedError extends Error {
     }
 }
 
+export class UnknownRateLimitError extends Error {
+    constructor(public readonly key: string) {
+        super(`Rate limited by ${key}: retry time is unknown`);
+        this.name = 'UnknownRateLimitError';
+    }
+}
+
 const blockedUntilByKey = new Map<string, number>();
+const unknownByKey = new Set<string>();
+const pendingUnknownByKey = new Map<string, number>();
+
+export const beginUnknownRateLimit = (key: string) => pendingUnknownByKey.set(key, (pendingUnknownByKey.get(key) ?? 0) + 1);
+export const finishUnknownRateLimit = (key: string, unknown: boolean) => {
+    if (unknown) unknownByKey.add(key);
+    const pending = (pendingUnknownByKey.get(key) ?? 1) - 1;
+    if (pending) pendingUnknownByKey.set(key, pending);
+    else pendingUnknownByKey.delete(key);
+};
+export const assertKnownRateLimit = (key: string) => {
+    if (unknownByKey.has(key) || pendingUnknownByKey.has(key)) throw new UnknownRateLimitError(key);
+};
 
 const toMs = (seconds: number) => Math.max(0, Math.ceil(seconds * 1000));
 
@@ -21,7 +41,7 @@ const parseSeconds = (raw: unknown): number | null => {
     if (typeof raw !== 'string' && typeof raw !== 'number') return null;
     if (String(raw).trim() === '') return null;
     const value = Number(String(raw).trim().replace(/s$/i, ''));
-    return Number.isFinite(value) && value >= 0 ? value : null;
+    return !Number.isNaN(value) && value >= 0 ? value : null;
 };
 
 /** `Retry-After` is either delta-seconds or an HTTP date. */
@@ -52,20 +72,21 @@ const retryInfoSeconds = (duration: unknown): number | null => {
 };
 
 const bodyWaitMs = (body: unknown): number | null => {
-    const waits: number[] = [];
+    let wait: number | null = null;
+    const include = (seconds: number) => { wait = Math.max(wait ?? 0, toMs(seconds)); };
     for (const entry of Array.isArray(body) ? body : [body]) {
         if (!entry || typeof entry !== 'object') continue;
         const record = entry as Record<string, any>;
         const retryAfter = parseSeconds(record.retry_after);
-        if (retryAfter !== null) waits.push(toMs(retryAfter));
+        if (retryAfter !== null) include(retryAfter);
         const details = record.error?.details;
         for (const detail of Array.isArray(details) ? details : []) {
             if (typeof detail?.['@type'] !== 'string' || !detail['@type'].endsWith('google.rpc.RetryInfo')) continue;
             const delay = retryInfoSeconds(detail.retryDelay);
-            if (delay !== null) waits.push(toMs(delay));
+            if (delay !== null) include(delay);
         }
     }
-    return waits.length ? Math.max(...waits) : null;
+    return wait;
 };
 
 /**
@@ -76,22 +97,27 @@ const bodyWaitMs = (body: unknown): number | null => {
 export const statedWaitMs = (headers: HeaderReader | undefined, body: unknown, now = Date.now(), status?: number): number | null => {
     const header = (name: string) => headers?.get(name) ?? null;
     const exhausted = status === 429 || header('x-ratelimit-remaining')?.trim() === '0' || header('ratelimit-remaining')?.trim() === '0';
-    const resetApplies = status === undefined || status < 200 || status >= 300 || exhausted;
     const candidates = [
         parseRetryAfter(header('retry-after'), now),
-        !resetApplies || parseSeconds(header('x-ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('x-ratelimit-reset-after'))!),
-        !resetApplies || parseSeconds(header('ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('ratelimit-reset-after'))!),
-        !resetApplies || parseSeconds(header('ratelimit-reset')) === null ? null : toMs(parseSeconds(header('ratelimit-reset'))!),
+        parseSeconds(header('x-ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('x-ratelimit-reset-after'))!),
+        parseSeconds(header('ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('ratelimit-reset-after'))!),
+        parseSeconds(header('ratelimit-reset')) === null ? null : toMs(parseSeconds(header('ratelimit-reset'))!),
         exhausted ? parseReset(header('x-ratelimit-reset'), now) : null,
         bodyWaitMs(body)
     ].filter((ms): ms is number => ms !== null);
     return candidates.length > 0 ? Math.max(...candidates) : null;
 };
 
-/** Record that `key` must not be called for `waitMs` (only ever extends an existing block). */
+/** Record the wait, returning true if its deadline is unrepresentable and held as unknown. */
 export const recordRateLimit = (key: string, waitMs: number, now = Date.now()) => {
     const until = now + waitMs;
+    // An unrepresentable deadline cannot safely expire or be sent as Retry-After.
+    if (!Number.isSafeInteger(waitMs) || !Number.isSafeInteger(until)) {
+        unknownByKey.add(key);
+        return true;
+    }
     if (until > (blockedUntilByKey.get(key) ?? 0)) blockedUntilByKey.set(key, until);
+    return false;
 };
 
 export const rateLimitWaitRemainingMs = (key: string, now = Date.now()) => Math.max(0, (blockedUntilByKey.get(key) ?? 0) - now);
@@ -104,11 +130,13 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * millisecond or more before Date.now() reaches the stated time: re-check and keep waiting until it has.
  */
 export const waitForRateLimit = async (key: string, maxWaitMs: number): Promise<void> => {
+    assertKnownRateLimit(key);
     for (let remaining = rateLimitWaitRemainingMs(key); remaining > 0; remaining = rateLimitWaitRemainingMs(key)) {
         if (remaining > maxWaitMs) throw new RateLimitedError(key, remaining);
         await sleep(remaining);
+        assertKnownRateLimit(key);
     }
 };
 
 /** Test seam: forget every recorded limit. */
-export const resetRateLimits = () => blockedUntilByKey.clear();
+export const resetRateLimits = () => { blockedUntilByKey.clear(); unknownByKey.clear(); pendingUnknownByKey.clear(); };

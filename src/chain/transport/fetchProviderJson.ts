@@ -1,4 +1,4 @@
-import { HeaderReader, RateLimitedError, rateLimitWaitRemainingMs, recordRateLimit, statedWaitMs, waitForRateLimit } from './rateLimit';
+import { assertKnownRateLimit, beginUnknownRateLimit, finishUnknownRateLimit, HeaderReader, RateLimitedError, UnknownRateLimitError, rateLimitWaitRemainingMs, recordRateLimit, statedWaitMs, waitForRateLimit } from './rateLimit';
 
 // Shared provider transport: rate-limited, retrying JSON fetch with provider-aware payload-error
 // detection. Ported from the handle.me BFF (the mature implementation) into kora-labs-common so
@@ -35,7 +35,7 @@ export interface RateLimitedResponse<R> {
     statedWait: boolean;
 }
 
-/** The call's own deadline expired (headers or body never completed). The queue and any caller lock are released. */
+/** A legacy call's own deadline expired before headers or body completed. */
 export class RequestTimeoutError extends Error {
     readonly code = 'ETIMEDOUT';
     constructor(readonly rateLimitKey: string, readonly timeoutMs: number) {
@@ -51,6 +51,10 @@ export interface RateLimitedResponseOptions<R extends RateLimitResponse> {
     requestTimeoutMs?: number;
     /** Omit to retain an unpaced caller's existing concurrency. */
     maxRps?: number;
+    /** Block this key when a 429 supplies no usable wait, without inventing a deadline. */
+    holdUnknown429?: boolean;
+    /** Fence same-key dispatches until each opted-in attempt and its response body are observed. */
+    fenceUnresolvedAttempts?: boolean;
     /** The actual producer must honor manual redirects; it must not follow inside this callback. Pass `signal` to cancel the socket. */
     dispatch: (options: { redirect: 'manual'; signal: AbortSignal }) => Promise<R>;
     /** Optional native-error context, without wrapping the fetch promise before header observation. */
@@ -83,11 +87,17 @@ export interface ProviderRequestOptions {
     headers?: Record<string, string>;
     body?: string | Uint8Array;
     maxRetries?: number;
+    /** Whether a rate-limited response may be retried after its stated wait. Defaults to true. */
+    retryRateLimited?: boolean;
     retryBaseDelayMs?: number;
     maxRps?: number;
     rateLimitKey?: string;
     /** Per-attempt deadline (dispatch through body read). Defaults to 30s. */
     requestTimeoutMs?: number;
+    /** Fence unresolved attempts on this key; defaults to legacy behavior. */
+    fenceUnresolvedAttempts?: boolean;
+    /** Block this key when a 429 supplies no usable wait. */
+    holdUnknown429?: boolean;
     /** Longest server-stated rate-limit wait to sit out in-process; longer waits throw RateLimitedError. */
     maxRateLimitWaitMs?: number;
     fetcher?: ProviderFetcher;
@@ -116,6 +126,15 @@ const RETRIABLE_MESSAGE_SNIPPETS = [
 ];
 
 const rateLimitStates = new Map<string, ProviderRateLimitState>();
+const unresolvedAttempts = new Map<string, Promise<void>>();
+interface LegacyAttempt {
+    changed: Promise<void>;
+    wake: () => void;
+    ambiguous: boolean;
+}
+const legacyAttempts = new Map<string, Set<LegacyAttempt>>();
+const legacyFenceKeys = new Set<string>();
+const legacyBare429 = new Set<string>();
 
 // The deadline timer is bound at load so a test or caller shim that replaces setTimeout for sleeps
 // (to skip waiting) cannot make every request time out instantly.
@@ -299,52 +318,165 @@ export const fetchRateLimitedResponse = <R extends RateLimitResponse>({
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     maxRps,
+    holdUnknown429 = false,
+    fenceUnresolvedAttempts = false,
     dispatch,
     onDispatchError,
     readText
 }: RateLimitedResponseOptions<R>): Promise<RateLimitedResponse<R>> => {
     const start = async (): Promise<RateLimitedResponse<R>> => {
         for (;;) {
+            if (holdUnknown429 && legacyBare429.has(rateLimitKey)) {
+                beginUnknownRateLimit(rateLimitKey);
+                finishUnknownRateLimit(rateLimitKey, true);
+                throw new UnknownRateLimitError(rateLimitKey);
+            }
+            const existingAttempt = unresolvedAttempts.get(rateLimitKey);
+            if (existingAttempt) {
+                await existingAttempt;
+                if (unresolvedAttempts.get(rateLimitKey) === existingAttempt) throw new UnknownRateLimitError(rateLimitKey);
+                continue;
+            }
+            const prior = legacyAttempts.get(rateLimitKey);
+            if (fenceUnresolvedAttempts && prior?.size) legacyFenceKeys.add(rateLimitKey);
+            if (fenceUnresolvedAttempts || legacyFenceKeys.has(rateLimitKey)) {
+                if (prior?.size) {
+                    if ([...prior].some(attempt => attempt.ambiguous)) throw new UnknownRateLimitError(rateLimitKey);
+                    await Promise.race([...prior].map(attempt => attempt.changed));
+                    continue;
+                }
+                legacyFenceKeys.delete(rateLimitKey);
+            }
             await waitForRateLimit(rateLimitKey, maxRateLimitWaitMs);
+            // Another caller may have acquired this key during the await continuation gap.
+            if (unresolvedAttempts.has(rateLimitKey) || (holdUnknown429 && legacyBare429.has(rateLimitKey)) ||
+                ((fenceUnresolvedAttempts || legacyFenceKeys.has(rateLimitKey)) && legacyAttempts.has(rateLimitKey))) continue;
             // A response can extend the floor in the await continuation gap.
             // No await may separate this final check from actual dispatch.
+            assertKnownRateLimit(rateLimitKey);
             if (rateLimitWaitRemainingMs(rateLimitKey) > 0) continue;
             // One deadline covers dispatch AND the body read. It is a race, not only an abort signal, so a
             // producer that ignores the signal still cannot hold the same-key queue (or a caller's lock) forever.
             const controller = new AbortController();
+            let wakeAttempt!: () => void;
+            const unresolved = new Promise<void>(resolve => { wakeAttempt = resolve; });
+            if (fenceUnresolvedAttempts) unresolvedAttempts.set(rateLimitKey, unresolved);
+            let legacy: LegacyAttempt | undefined;
+            if (!fenceUnresolvedAttempts) {
+                let wake!: () => void;
+                const changed = new Promise<void>(resolve => { wake = resolve; });
+                legacy = { changed, wake, ambiguous: false };
+                const attempts = legacyAttempts.get(rateLimitKey) ?? new Set<LegacyAttempt>();
+                attempts.add(legacy);
+                legacyAttempts.set(rateLimitKey, attempts);
+            }
+            let timedOut = false;
             let timer: NodeJS.Timeout | undefined;
             const deadline = new Promise<never>((_, reject) => {
                 timer = deadlineTimer(() => {
-                    const error = new RequestTimeoutError(rateLimitKey, requestTimeoutMs);
-                    controller.abort(error);
+                    timedOut = true;
+                    const error = fenceUnresolvedAttempts ? new UnknownRateLimitError(rateLimitKey) : new RequestTimeoutError(rateLimitKey, requestTimeoutMs);
+                    if (legacy) { legacy.ambiguous = true; legacy.wake(); }
+                    wakeAttempt();
                     reject(error);
+                    controller.abort(error);
                 }, requestTimeoutMs);
             });
             deadline.catch(() => undefined);
+            // Fence this key before physical dispatch; a caller deadline cannot resolve the attempt.
+            if (fenceUnresolvedAttempts) beginUnknownRateLimit(rateLimitKey);
+            let finished = false;
+            const finishAttempt = (unknown: boolean) => {
+                if (finished) return;
+                if (legacy) {
+                    if (unknown) {
+                        legacy.ambiguous = true;
+                    } else {
+                        finished = true;
+                        const attempts = legacyAttempts.get(rateLimitKey);
+                        attempts?.delete(legacy);
+                        if (attempts?.size === 0) legacyAttempts.delete(rateLimitKey);
+                    }
+                    legacy.wake();
+                    return;
+                }
+                finished = true;
+                finishUnknownRateLimit(rateLimitKey, unknown);
+                if (unresolvedAttempts.get(rateLimitKey) === unresolved) unresolvedAttempts.delete(rateLimitKey);
+                wakeAttempt();
+            };
+            const unknownAttempt = (cause: unknown) => Object.assign(new UnknownRateLimitError(rateLimitKey), { cause });
             let pending: Promise<R>;
             try {
                 pending = dispatch({ redirect: 'manual', signal: controller.signal });
             } catch (error) {
                 clearDeadline(timer);
+                finishAttempt(true);
+                if (fenceUnresolvedAttempts) throw unknownAttempt(error);
                 if (onDispatchError) onDispatchError(error);
                 throw error;
             }
-            pending.catch(() => undefined); // a late failure after the deadline must not become unhandled
-            return Promise.race([pending, deadline]).then(async (response) => {
+            // A dispatcher may ignore abort and yield headers after the caller has timed out. The caller
+            // has gone, but those observed rate signals still govern later same-key dispatches.
+            void pending.then(async (response) => {
+                if (!timedOut) return;
                 const headerAt = Date.now();
                 const headerWait = statedWaitMs(response.headers, undefined, headerAt, response.status);
                 if (headerWait !== null) recordRateLimit(rateLimitKey, headerWait, headerAt);
+                const legacyPending = !fenceUnresolvedAttempts && holdUnknown429 && response.status === 429;
+                if (legacyPending) beginUnknownRateLimit(rateLimitKey);
+                let bodyWait: number | null = null;
+                let failed = true;
+                try {
+                    const text = readText && !hasNodeStreamBody(response)
+                        ? await readText(response)
+                        : (await readOriginalBody(response as unknown as BufferableResponse)).text;
+                    const bodyAt = Date.now();
+                    bodyWait = statedWaitMs(undefined, parseJson(text).value, bodyAt, response.status);
+                    if (bodyWait !== null) recordRateLimit(rateLimitKey, bodyWait, bodyAt);
+                    failed = false;
+                } finally {
+                    const bare429 = response.status === 429 && headerWait === null && bodyWait === null;
+                    if (!failed && !holdUnknown429 && bare429) legacyBare429.add(rateLimitKey);
+                    const unknown = failed || (holdUnknown429 && bare429);
+                    finishAttempt(unknown);
+                    if (legacyPending) finishUnknownRateLimit(rateLimitKey, headerWait === null && bodyWait === null);
+                }
+            }).catch(() => finishAttempt(true));
+            return Promise.race([pending, deadline]).then(async (response) => {
+                const headerAt = Date.now();
+                const headerWait = statedWaitMs(response.headers, undefined, headerAt, response.status);
+                const unknownHeader = headerWait !== null && recordRateLimit(rateLimitKey, headerWait, headerAt);
+                const unknownPending = !fenceUnresolvedAttempts && holdUnknown429 && response.status === 429 && headerWait === null;
+                if (unknownPending) beginUnknownRateLimit(rateLimitKey);
+                if (fenceUnresolvedAttempts && holdUnknown429 && response.status === 429 && headerWait === null) wakeAttempt();
                 let text: string;
                 let delivered: R = response;
                 try {
-                    if (readText && !hasNodeStreamBody(response)) {
-                        text = await Promise.race([readText(response), deadline]);
-                    } else {
-                        const buffered = await Promise.race([readOriginalBody(response as unknown as BufferableResponse), deadline]);
-                        text = buffered.text;
-                        delivered = rebuildResponse(response, buffered.bytes);
-                    }
+                    const body = readText && !hasNodeStreamBody(response)
+                        ? readText(response).then(text => ({ text, bytes: undefined }))
+                        : readOriginalBody(response as unknown as BufferableResponse);
+                    // If the body outlives the caller, preserve any wait it later states too.
+                    void body.then(({ text: lateText }) => {
+                        if (!timedOut) return;
+                        const bodyAt = Date.now();
+                        const bodyWait = statedWaitMs(undefined, parseJson(lateText).value, bodyAt, response.status);
+                        if (bodyWait !== null) recordRateLimit(rateLimitKey, bodyWait, bodyAt);
+                        const bare429 = response.status === 429 && headerWait === null && bodyWait === null;
+                        if (!holdUnknown429 && bare429) legacyBare429.add(rateLimitKey);
+                        finishAttempt(holdUnknown429 && bare429);
+                    }).catch(() => finishAttempt(true));
+                    const buffered = await Promise.race([body, deadline]);
+                    text = buffered.text;
+                    delivered = rebuildResponse(response, buffered.bytes);
                 } catch (error) {
+                    if (!timedOut) finishAttempt(true);
+                    if (unknownPending) {
+                        finishUnknownRateLimit(rateLimitKey, true);
+                        throw new UnknownRateLimitError(rateLimitKey);
+                    }
+                    if (fenceUnresolvedAttempts) throw unknownAttempt(error);
+                    if (unknownHeader) throw new UnknownRateLimitError(rateLimitKey);
                     // Body failure does not erase the response we already observed.
                     if (typeof error === 'object' && error !== null) observedResponseStatuses.set(error, response.status);
                     // Keep the original response/error for each caller's existing body contract.
@@ -353,10 +485,18 @@ export const fetchRateLimitedResponse = <R extends RateLimitResponse>({
                 const bodyAt = Date.now();
                 const { value: parsed, parseError } = parseJson(text);
                 const bodyWait = statedWaitMs(undefined, parsed, bodyAt, response.status);
-                if (bodyWait !== null) recordRateLimit(rateLimitKey, bodyWait, bodyAt);
+                const unknownBody = bodyWait !== null && recordRateLimit(rateLimitKey, bodyWait, bodyAt);
+                const bare429 = response.status === 429 && headerWait === null && bodyWait === null;
+                if (!holdUnknown429 && bare429) legacyBare429.add(rateLimitKey);
+                const unknown429 = holdUnknown429 && bare429;
+                finishAttempt(unknown429);
+                if (unknownPending) finishUnknownRateLimit(rateLimitKey, bodyWait === null);
+                if (unknownHeader || unknownBody || unknown429) throw new UnknownRateLimitError(rateLimitKey);
                 return { response: delivered, body: { ok: true, text, parsed, parseError }, statedWait: headerWait !== null || bodyWait !== null } as RateLimitedResponse<R>;
             }, (error) => {
-                if (error instanceof RequestTimeoutError || !onDispatchError) throw error;
+                if (error instanceof RequestTimeoutError || error instanceof UnknownRateLimitError) throw error;
+                if (fenceUnresolvedAttempts) throw unknownAttempt(error);
+                if (!onDispatchError) throw error;
                 return onDispatchError(error);
             }).finally(() => clearDeadline(timer));
         }
@@ -373,9 +513,12 @@ export const fetchProviderJson = async <T>({
     headers,
     body,
     maxRetries = DEFAULT_MAX_RETRIES,
+    retryRateLimited = true,
     retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
     maxRps = DEFAULT_MAX_RPS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    fenceUnresolvedAttempts = false,
+    holdUnknown429 = false,
     rateLimitKey = provider,
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
     fetcher = defaultFetch
@@ -386,12 +529,12 @@ export const fetchProviderJson = async <T>({
     // Retry loop: exits only via return (success) or throw (non-retriable / retries exhausted).
     // eslint-disable-next-line no-constant-condition
     while (true) {
-        // A wait recorded by ANY earlier call on this key (this process) is honored before calling again.
-        await waitForRateLimit(rateLimitKey, maxRateLimitWaitMs);
+        // Preserve the outer wait, while allowing the shared raw transport to serialize an in-flight attempt.
+        if (!unresolvedAttempts.has(rateLimitKey)) await waitForRateLimit(rateLimitKey, maxRateLimitWaitMs);
         let rateLimited: { waitMs: number | null; error: Error } | undefined;
         try {
             const observed = await fetchRateLimitedResponse({
-                rateLimitKey, maxRateLimitWaitMs, maxRps, requestTimeoutMs,
+                rateLimitKey, maxRateLimitWaitMs, maxRps, requestTimeoutMs, fenceUnresolvedAttempts, holdUnknown429,
                 dispatch: ({ redirect, signal }) => fetcher(url, { method, headers, body, redirect, signal }),
                 readText: (response) => response.text()
             });
@@ -428,7 +571,7 @@ export const fetchProviderJson = async <T>({
         } catch (error: any) {
             // A timed-out non-GET may have been applied upstream; never replay it blindly.
             if (error instanceof RequestTimeoutError && method.toUpperCase() !== 'GET') throw error;
-            if (error instanceof RateLimitedError || attempt >= maxRetries || !isRetriableError(provider, error)) {
+            if (error instanceof UnknownRateLimitError || error instanceof RateLimitedError || attempt >= maxRetries || !isRetriableError(provider, error)) {
                 throw error;
             }
             attempt++;
@@ -438,7 +581,7 @@ export const fetchProviderJson = async <T>({
 
         // Rate limited: never call again before the stated time; with no stated time, stop.
         const { waitMs, error } = rateLimited;
-        if (waitMs === null) throw error;
+        if (!retryRateLimited || waitMs === null) throw error;
         // Sitting out a stated wait is not a blind retry, so it does not spend `maxRetries` — but it is bounded.
         if (++rateLimitWaits > MAX_RATE_LIMIT_WAITS || waitMs > maxRateLimitWaitMs) {
             throw new RateLimitedError(rateLimitKey, waitMs, error.message);
