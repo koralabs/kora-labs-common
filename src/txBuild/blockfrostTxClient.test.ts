@@ -1,6 +1,6 @@
 import { Cardano, Serialization } from '@cardano-sdk/core';
 import { resetRateLimits } from '../chain/transport/rateLimit';
-import { BlockfrostTxClient, protocolParametersFromChain, valueFromBlockfrost } from './blockfrost';
+import { BlockfrostEvaluationError, BlockfrostTxClient, protocolParametersFromChain, valueFromBlockfrost } from './blockfrost';
 
 const POLICY = 'ab'.repeat(28);
 const ADDR = 'addr_test1wz3ctt45cvuqkljqpv2wqy2zkdgwq8qa6xakmzz6f2xv0pgqr6lh0';
@@ -159,5 +159,113 @@ describe('BlockfrostTxClient writes', () => {
         const down = clientWith({ 'tx/submit': { status: 500, body: { message: 'node down' } } });
         await expect(down.client.submitTx('84a1')).rejects.toBeDefined();
         expect(down.calls).toHaveLength(1);
+    });
+});
+
+describe('BlockfrostTxClient on Demeter', () => {
+    // Fake Demeter at the network boundary. Scripts really run (scalus): a validator that returns unit, and one that errors.
+    const ALWAYS_SUCCEEDS = '450101002499';
+    const ALWAYS_FAILS = '450101002601';
+    const params = require('../chain/providers/fixtures/previewProtocolParams.json').blockfrost;
+    const WALLET = 'addr_test1vz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerspjrlsz';
+    const SPENT = 'a1'.repeat(32);
+    const COLLATERAL = 'c3'.repeat(32);
+
+    const script = (bytes: string): Cardano.PlutusScript => ({ __type: Cardano.ScriptType.Plutus, version: Cardano.PlutusLanguageVersion.V3, bytes: bytes as never });
+    const scriptAddress = (bytes: string) =>
+        Cardano.EnterpriseAddress.fromCredentials(0, { type: Cardano.CredentialType.ScriptHash, hash: Serialization.Script.fromCore(script(bytes)).hash() as never }).toAddress().toBech32();
+    const spendTx = (bytes: string) =>
+        Serialization.Transaction.fromCore({
+            id: '0'.repeat(64),
+            body: {
+                inputs: [{ txId: SPENT, index: 0 }],
+                collaterals: [{ txId: COLLATERAL, index: 0 }],
+                outputs: [{ address: Cardano.PaymentAddress(WALLET), value: { coins: BigInt(4_000_000) } }],
+                fee: BigInt(1_000_000)
+            },
+            witness: {
+                signatures: new Map(),
+                scripts: [script(bytes)],
+                redeemers: [{ purpose: 'spend', index: 0, data: { constructor: BigInt(0), fields: { items: [] } }, executionUnits: { memory: 0, steps: 0 } }]
+            },
+            isValid: true
+        } as unknown as Cardano.Tx).toCbor() as string;
+    const collateralUtxo: Cardano.Utxo = [
+        { txId: Cardano.TransactionId(COLLATERAL), index: 0, address: WALLET as Cardano.PaymentAddress },
+        { address: WALLET as Cardano.PaymentAddress, value: { coins: BigInt(5_000_000) } }
+    ];
+
+    const demeterWith = (routes: Record<string, { status?: number; body: unknown; headers?: Record<string, string> }>, key = 'dmtr-test') => {
+        const calls: { url: string; init?: any }[] = [];
+        const all: typeof routes = { '/genesis': { body: { network_magic: 2 } }, ...routes };
+        const client = new BlockfrostTxClient({
+            network: 'Preview',
+            blockfrostApiKey: 'hosted-key-must-not-be-used',
+            demeterBlockfrostApiKey: key,
+            fetcher: async (url, init) => {
+                calls.push({ url, init });
+                const route = Object.keys(all).find((r) => url.endsWith(r));
+                const hit = route ? all[route] : { status: 404, body: { status_code: 404, message: 'nf' } };
+                return { ...respond(hit.status ?? 200, hit.body), headers: { get: (name: string) => hit.headers?.[name.toLowerCase()] ?? null } };
+            }
+        });
+        return { client, calls };
+    };
+    const spentOutput = (bytes: string, extra: object = { consumed_by_tx: null }) => ({
+        [`/txs/${SPENT}/utxos`]: { body: { outputs: [{ address: scriptAddress(bytes), output_index: 0, amount: [{ unit: 'lovelace', quantity: '5000000' }], inline_datum: 'd87980', ...extra }] } },
+        '/epochs/latest/parameters': { body: params }
+    });
+
+    it('evaluates by running the scripts itself: chain inputs are read from Demeter, supplied ones are not, and nothing is posted', async () => {
+        const { client, calls } = demeterWith(spentOutput(ALWAYS_SUCCEEDS), 'key-evaluate');
+        const units = await client.evaluateTx(spendTx(ALWAYS_SUCCEEDS), [collateralUtxo]);
+        expect([...units.keys()]).toEqual(['spend:0']);
+        expect(units.get('spend:0')!.memory).toBeGreaterThan(0);
+        expect(units.get('spend:0')!.steps).toBeGreaterThan(0);
+        expect(calls.map((c) => c.url.replace('https://cardano-preview.blockfrost-m1.dmtr.host', ''))).toEqual(['/genesis', `/txs/${SPENT}/utxos`, '/epochs/latest/parameters']);
+        for (const { init } of calls) {
+            expect(init.headers['dmtr-api-key']).toBe('key-evaluate');
+            expect(init.headers.project_id).toBeUndefined();
+            expect(init.method).toBe('GET');
+        }
+    });
+
+    it('reports a failing script as an evaluation error', async () => {
+        const { client } = demeterWith(spentOutput(ALWAYS_FAILS), 'key-fails');
+        await expect(client.evaluateTx(spendTx(ALWAYS_FAILS), [collateralUtxo])).rejects.toBeInstanceOf(BlockfrostEvaluationError);
+    });
+
+    it('refuses a spentness answer Demeter did not give', async () => {
+        const { client } = demeterWith(spentOutput(ALWAYS_SUCCEEDS, {}), 'key-unknown-spent');
+        await expect(client.getUtxo(`${SPENT}#0`)).rejects.toThrow(/lacks consumed_by_tx/);
+        await expect(demeterWith(spentOutput(ALWAYS_SUCCEEDS, { consumed_by_tx: 'd4'.repeat(32) }), 'key-spent').client.getUtxo(`${SPENT}#0`)).rejects.toThrow(/already spent/);
+    });
+
+    it('sends a submit once: no resend after a 5xx or after a 429 that states a wait, even a zero one', async () => {
+        const accepted = demeterWith({ '/tx/submit': { body: TX } }, 'key-submit');
+        expect(await accepted.client.submitTx('84a1')).toBe(TX);
+        expect(accepted.calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
+            'GET https://cardano-preview.blockfrost-m1.dmtr.host/genesis',
+            'POST https://cardano-preview.blockfrost-m1.dmtr.host/tx/submit'
+        ]);
+        for (const [name, reply] of [
+            ['key-500', { status: 500, body: { message: 'node down' } }],
+            ['key-429-zero', { status: 429, body: '', headers: { 'retry-after': '0' } }],
+            ['key-429-wait', { status: 429, body: '', headers: { 'retry-after': '60' } }]
+        ] as const) {
+            resetRateLimits();
+            const { client, calls } = demeterWith({ '/tx/submit': reply }, name);
+            await expect(client.submitTx('84a1')).rejects.toBeDefined();
+            expect(calls.filter((c) => c.init.method === 'POST')).toHaveLength(1);
+        }
+    });
+
+    it('refuses a key of another network before trusting anything, and a blank key, without touching hosted', async () => {
+        const wrong = demeterWith({ '/genesis': { body: { network_magic: 1 } }, '/blocks/latest': { body: {} } }, 'key-preprod');
+        await expect(wrong.client.getLatestBlock()).rejects.toThrow(/does not serve preview/);
+        expect(wrong.calls).toHaveLength(1);
+        const blank = demeterWith({}, ' ');
+        await expect(blank.client.getLatestBlock()).rejects.toThrow('DEMETER_BLOCKFROST_API_KEY is required');
+        expect(blank.calls).toHaveLength(0);
     });
 });

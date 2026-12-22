@@ -1,10 +1,14 @@
-// Blockfrost access for building/evaluating/submitting script transactions, returning @cardano-sdk/core
-// types. Every call goes through the shared rate-limited transport (fetchProviderJson), which honors
-// Retry-After and friends process-wide.
+// Blockfrost-format access for building/evaluating/submitting script transactions, returning @cardano-sdk/core
+// types: hosted Blockfrost by default, or Demeter's compatible REST port when `demeterBlockfrostApiKey` is given
+// (then hosted is never contacted). Every call goes through the shared rate-limited transport
+// (fetchProviderJson), which honors Retry-After and friends process-wide.
 import { Cardano, Serialization } from '@cardano-sdk/core';
+import { assertDemeterKeyNetwork, demeterRest } from '../chain/providers/Blockfrost';
 import { fetchProviderJson, ProviderRequestOptions } from '../chain/transport/fetchProviderJson';
+import { waitForRateLimit } from '../chain/transport/rateLimit';
 import { ChainProtocolParameters } from '../chain/failover/interfaces';
 import { ExUnits, ratio } from './fees';
+import { localEvaluator } from './scalus';
 import { RedeemerKey, ScriptTxProtocolParameters } from './scriptTx';
 
 type BlockfrostAmount = { unit: string; quantity: string }[];
@@ -109,20 +113,44 @@ export class BlockfrostTxClient {
     private readonly scripts = new Map<string, Promise<BlockfrostScript>>();
     private readonly host: string;
 
-    constructor(private readonly config: { network: string; blockfrostApiKey: string; fetcher?: ProviderRequestOptions['fetcher'] }) {
+    constructor(
+        private readonly config: {
+            network: string;
+            /** Hosted Blockfrost project key. Unused when `demeterBlockfrostApiKey` is given. */
+            blockfrostApiKey?: string;
+            /** Demeter REST port key for this network. When present (even blank), hosted Blockfrost is never contacted. */
+            demeterBlockfrostApiKey?: string;
+            fetcher?: ProviderRequestOptions['fetcher'];
+        }
+    ) {
         this.host = `https://cardano-${config.network.toLowerCase()}.blockfrost.io/api/v0`;
     }
 
-    private request<T>(path: string, init: { method?: string; body?: string | Uint8Array; contentType?: string } = {}): Promise<T> {
+    private demeter() {
+        return this.config.demeterBlockfrostApiKey === undefined ? undefined : demeterRest(this.config.network, this.config.demeterBlockfrostApiKey);
+    }
+
+    private async request<T>(path: string, init: { method?: string; body?: string | Uint8Array; contentType?: string } = {}): Promise<T> {
+        const demeter = this.demeter();
+        if (demeter) {
+            await assertDemeterKeyNetwork(demeter, this.config.fetcher);
+            // A Demeter submit is sent once: wait out any hold first, then no stated wait, however short, leads to a resend.
+            if (init.method === 'POST') await waitForRateLimit(demeter.rateLimitKey, 30_000);
+        }
         return fetchProviderJson<T>({
-            provider: 'Blockfrost',
-            url: `${this.host}/${path.replace(/^\//, '')}`,
+            provider: demeter?.provider ?? 'Blockfrost',
+            url: `${demeter?.baseUrl ?? this.host}/${path.replace(/^\//, '')}`,
             method: init.method ?? 'GET',
-            headers: { project_id: this.config.blockfrostApiKey, 'Content-Type': init.contentType ?? 'application/json' },
+            headers: {
+                ...(demeter ? demeter.headers : { project_id: this.config.blockfrostApiKey ?? '' }),
+                'Content-Type': init.contentType ?? 'application/json'
+            },
             body: init.body,
             fetcher: this.config.fetcher,
+            ...(demeter ? { rateLimitKey: demeter.rateLimitKey } : {}),
             // Submission/evaluation are not idempotent-safe to blind-retry on 5xx; rate limits are still honored.
-            ...(init.method === 'POST' ? { maxRetries: 0 } : {})
+            ...(init.method === 'POST' ? { maxRetries: 0 } : {}),
+            ...(demeter && init.method === 'POST' ? { maxRateLimitWaitMs: -1 } : {})
         });
     }
 
@@ -205,6 +233,7 @@ export class BlockfrostTxClient {
         const tx = await this.request<{ outputs: BlockfrostUtxo[] }>(`txs/${txHash}/utxos`);
         const output = tx.outputs.find((o) => o.output_index === Number(index));
         if (!output) throw new Error(`${ref} does not exist`);
+        if (this.demeter() && output.consumed_by_tx === undefined) throw new Error(`Demeter output ${ref} lacks consumed_by_tx`);
         if (output.consumed_by_tx) throw new Error(`${ref} already spent by ${output.consumed_by_tx}`);
         return this.toUtxo(output, txHash, output.address!);
     }
@@ -214,8 +243,34 @@ export class BlockfrostTxClient {
         return this.getOrNull(`accounts/${stakeAddress}`);
     }
 
-    /** Node (Ogmios) evaluation of every redeemer; `additionalUtxos` supplies inputs not yet on chain. */
+    /**
+     * Demeter mode runs the scripts here with scalus (an optional peer dependency): every input the tx spends, references or posts
+     * as collateral is taken from `additionalUtxos`, or read from the chain.
+     */
+    private async evaluateLocally(cbor: string, additionalUtxos: Cardano.Utxo[]): Promise<Map<RedeemerKey, ExUnits>> {
+        const body = Serialization.Transaction.fromCbor(cbor as Serialization.TxCBOR).body();
+        const inputs = [...body.inputs().values(), ...(body.referenceInputs()?.values() ?? []), ...(body.collateral()?.values() ?? [])];
+        const supplied = new Map(additionalUtxos.map((utxo) => [`${utxo[0].txId}#${utxo[0].index}`, utxo]));
+        const utxos: Cardano.Utxo[] = [];
+        for (const ref of new Set(inputs.map((input) => `${input.transactionId()}#${Number(input.index())}`))) {
+            utxos.push(supplied.get(ref) ?? (await this.getUtxo(ref)));
+        }
+        const { costModels } = await this.getProtocolParameters();
+        const evaluate = localEvaluator({ utxos, costModels, network: this.demeter()!.network });
+        try {
+            return await evaluate(cbor);
+        } catch (error) {
+            if ((error as { code?: string }).code === 'MODULE_NOT_FOUND') throw error;
+            throw new BlockfrostEvaluationError((error as Error).message ?? String(error));
+        }
+    }
+
+    /**
+     * Ex-units of every redeemer; `additionalUtxos` supplies inputs not yet on chain. Hosted Blockfrost asks its node (Ogmios);
+     * with Demeter, whose evaluator is unproven for additional UTxOs, the scripts run locally (scalus).
+     */
     async evaluateTx(cbor: string, additionalUtxos: Cardano.Utxo[] = []): Promise<Map<RedeemerKey, ExUnits>> {
+        if (this.demeter()) return this.evaluateLocally(cbor, additionalUtxos);
         const response = await this.request<{ result?: { EvaluationResult?: Record<string, { memory: number; steps: number }>; EvaluationFailure?: unknown }; fault?: unknown }>(
             'utils/txs/evaluate/utxos',
             { method: 'POST', body: JSON.stringify({ cbor, additionalUtxoSet: additionalUtxos.map(toOgmiosUtxo) }) }

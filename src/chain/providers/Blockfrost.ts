@@ -1,7 +1,7 @@
 import { AssetNameLabel } from '../../types';
 import { ICreatorDefaults } from '../../handles/interfaces';
 import { AccountAsset, AddressInfo, ChainProtocolParameters, ChainProvider, ChainProviderAsset, ChainProviderUtxo } from '../failover/interfaces';
-import { fetchProviderJson, providerNotFoundError } from '../transport/fetchProviderJson';
+import { fetchProviderJson, providerNotFoundError, ProviderRequestOptions } from '../transport/fetchProviderJson';
 import { getImageDataFromDatum } from '../datum/imageDatum';
 import { ChainProviderConfig, defaultApiHost, normalizeNetwork } from '../providerConfig';
 
@@ -30,16 +30,54 @@ interface DrepMetadata {
     };
 }
 
+/**
+ * The one way to address Demeter's Blockfrost-format REST port: a fixed origin per network, the key in the header only, and one
+ * rate-limit hold per network.
+ */
+export const demeterRest = (network: string, apiKey: string | undefined) => {
+    const net = normalizeNetwork(network);
+    const key = apiKey?.trim();
+    if (!key) throw new Error('DEMETER_BLOCKFROST_API_KEY is required for Demeter REST');
+    return {
+        provider: 'Demeter' as const,
+        network: net as 'mainnet' | 'preview' | 'preprod',
+        baseUrl: `https://cardano-${net}.blockfrost-m1.dmtr.host`,
+        headers: { 'dmtr-api-key': key },
+        rateLimitKey: `DemeterREST:${net}`
+    };
+};
+
+const NETWORK_MAGIC = { mainnet: 764824073, preview: 2, preprod: 1 };
+const provenKeys = new Set<string>();
+
+/**
+ * Demeter's key, not the host, decides which network answers: a preprod key sent to the mainnet host returns preprod data. Harness
+ * and tx-building callers, which read absence as a fact, prove the key's network before their first request (once per process).
+ */
+export const assertDemeterKeyNetwork = async (demeter: ReturnType<typeof demeterRest>, fetcher?: ProviderRequestOptions['fetcher']) => {
+    const proof = `${demeter.network}\n${demeter.headers['dmtr-api-key']}`;
+    if (provenKeys.has(proof)) return;
+    const genesis = await fetchProviderJson<{ network_magic?: number }>({
+        provider: demeter.provider,
+        url: `${demeter.baseUrl}/genesis`,
+        headers: demeter.headers,
+        rateLimitKey: demeter.rateLimitKey,
+        fetcher
+    });
+    if (genesis?.network_magic !== NETWORK_MAGIC[demeter.network]) {
+        throw new Error(`The Demeter key does not serve ${demeter.network} (network magic ${genesis?.network_magic})`);
+    }
+    provenKeys.add(proof);
+};
+
 /** Read a Blockfrost-format route on Demeter. Network selects a fixed origin; the port key is header-only. */
 export const fetchDemeterJson = async <T>(config: Pick<ChainProviderConfig, 'network' | 'demeterBlockfrostApiKey'>, path: string): Promise<T> => {
-    const network = normalizeNetwork(config.network);
-    const key = config.demeterBlockfrostApiKey?.trim();
-    if (!key) throw new Error('DEMETER_BLOCKFROST_API_KEY is required for Demeter REST');
+    const demeter = demeterRest(config.network, config.demeterBlockfrostApiKey);
     return fetchProviderJson<T>({
-        provider: 'Demeter',
-        url: `https://cardano-${network}.blockfrost-m1.dmtr.host/${path.replace(/^\/+/, '')}`,
-        headers: { 'dmtr-api-key': key, 'Content-Type': 'application/json' },
-        rateLimitKey: `DemeterREST:${network}`
+        provider: demeter.provider,
+        url: `${demeter.baseUrl}/${path.replace(/^\/+/, '')}`,
+        headers: { ...demeter.headers, 'Content-Type': 'application/json' },
+        rateLimitKey: demeter.rateLimitKey
     });
 };
 
