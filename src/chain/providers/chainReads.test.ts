@@ -3,7 +3,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Blockfrost } from './Blockfrost';
-import { Koios } from './Koios';
+import { Koios, ConsumerUnknownError } from './Koios';
 import { ChainProviderFailover } from '../failover/ChainProviderFailover';
 import { buildChainProviders } from '../config';
 import { protocolParametersFromChain } from '../../txBuild/blockfrost';
@@ -170,6 +170,36 @@ describe('getTxOutputConsumer', () => {
         expect(await koios.getTxOutputConsumer(TX, 1)).toBeNull();
         await expect(koios.getTxOutputConsumer(TX, 9)).rejects.toMatchObject({ status: 404 });
     });
+
+    // A busy address must not turn one spent lookup into a request per 50 txs of its history.
+    it('Koios: searches at most 1,000 txs, and past that says the consumer is unknown, not unspent or absent', async () => {
+        // The address history, oldest first; the output's own tx is its first row, as the inclusive block filter returns it.
+        const history = (consumerAt: number) => Array.from({ length: 1200 }, (_, i) => (i === 0 ? TX : i === consumerAt ? CONSUMER : i.toString(16).padStart(64, '0')));
+        let txs: string[] = [];
+        on('/utxo_info', () => ({ body: [{ ...koiosRow(0), is_spent: true }] }));
+        on('/address_txs', (url) => {
+            const query = new URL(url).searchParams;
+            const offset = Number(query.get('offset') ?? 0);
+            return { body: txs.slice(offset, offset + Number(query.get('limit'))).map((tx_hash) => ({ tx_hash })) };
+        });
+        on('/tx_info', (_, body) => ({
+            body: body._tx_hashes.map((h: string) => ({ tx_hash: h, outputs: [], inputs: h === CONSUMER ? [{ tx_hash: TX, tx_index: 0 }] : [] }))
+        }));
+
+        txs = history(999); // the last tx inside the bound
+        expect(await new Koios(cfg).getTxOutputConsumer(TX, 0)).toBe(CONSUMER);
+        expect(calls).toHaveLength(22);
+
+        calls.length = 0;
+        txs = history(1000); // one past it
+        const error = await new Koios(cfg).getTxOutputConsumer(TX, 0).then(
+            (value) => { throw new Error(`resolved ${value}`); },
+            (e) => e
+        );
+        expect(error).toBeInstanceOf(ConsumerUnknownError);
+        expect(error.status).toBeUndefined();
+        expect(calls).toHaveLength(22);
+    }, 30_000); // 44 requests at the transport's real 5/s pace
 
     it('Koios: an unspent answer must identify the requested output and explicitly report its state', async () => {
         const row = koiosRow(0);

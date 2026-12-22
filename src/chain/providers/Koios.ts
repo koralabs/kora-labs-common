@@ -32,6 +32,17 @@ const KOIOS_PAGE = 1000;
 /** Tx hashes per tx_info request when scanning for an output's consumer. */
 const TX_INFO_BATCH = 50;
 
+/**
+ * Koios knows the output is spent but the bounded search did not reach the spender. It is not an absence: it carries no `status`,
+ * and the output is not unspent.
+ */
+export class ConsumerUnknownError extends Error {
+    constructor(ref: string, address: string) {
+        super(`Koios: the consumer of ${ref} is unknown: not among the first ${KOIOS_PAGE} transactions at ${address} from its block`);
+        this.name = 'ConsumerUnknownError';
+    }
+}
+
 interface KoiosTx {
     tx_hash: string;
     outputs: KoiosTxOutput[];
@@ -414,25 +425,24 @@ export class Koios implements ChainProvider {
         if (utxo.is_spent === false) return null;
 
         // Koios has no spent-by index: scan the txs touching the output's address from its block on
-        // (inclusive: a chained spend can land in the same block) for the one that consumes it.
-        for (let offset = 0; ; offset += KOIOS_PAGE) {
-            const txs = await this.fetchKoios<{ tx_hash: string }[]>(
-                `/address_txs?order=block_height.asc&offset=${offset}&limit=${KOIOS_PAGE}`,
+        // (inclusive: a chained spend can land in the same block) for the one that consumes it. One page only: a busy address
+        // would otherwise cost a request per 50 txs of its whole history, on the shared per-process Koios queue.
+        const txs = await this.fetchKoios<{ tx_hash: string }[]>(
+            `/address_txs?order=block_height.asc&limit=${KOIOS_PAGE}`,
+            'POST',
+            JSON.stringify({ _addresses: [utxo.address], _after_block_height: utxo.block_height })
+        );
+        const candidates = txs.map((t) => t.tx_hash).filter((h) => h !== txHash);
+        for (let i = 0; i < candidates.length; i += TX_INFO_BATCH) {
+            const infos = await this.fetchKoios<KoiosTx[]>(
+                '/tx_info',
                 'POST',
-                JSON.stringify({ _addresses: [utxo.address], _after_block_height: utxo.block_height })
+                JSON.stringify({ _tx_hashes: candidates.slice(i, i + TX_INFO_BATCH), _inputs: true, _metadata: false, _assets: false, _withdrawals: false, _certs: false, _scripts: false, _bytecode: false, _governance: false })
             );
-            const candidates = txs.map((t) => t.tx_hash).filter((h) => h !== txHash);
-            for (let i = 0; i < candidates.length; i += TX_INFO_BATCH) {
-                const infos = await this.fetchKoios<KoiosTx[]>(
-                    '/tx_info',
-                    'POST',
-                    JSON.stringify({ _tx_hashes: candidates.slice(i, i + TX_INFO_BATCH), _inputs: true, _metadata: false, _assets: false, _withdrawals: false, _certs: false, _scripts: false, _bytecode: false, _governance: false })
-                );
-                const consumer = infos.find((t) => t.inputs?.some((input) => input.tx_hash === txHash && input.tx_index === outputIndex));
-                if (consumer) return consumer.tx_hash;
-            }
-            if (txs.length < KOIOS_PAGE) break;
+            const consumer = infos.find((t) => t.inputs?.some((input) => input.tx_hash === txHash && input.tx_index === outputIndex));
+            if (consumer) return consumer.tx_hash;
         }
+        if (txs.length >= KOIOS_PAGE) throw new ConsumerUnknownError(ref, utxo.address);
         throw new Error(`Koios reports ${ref} spent but no tx at ${utxo.address} consumes it`);
     }
 
