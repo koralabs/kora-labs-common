@@ -1,7 +1,7 @@
 /**
  * Live CIP-30 wallet emulator for browser journey suites (Playwright).
  *
- * Real keys derived from a mnemonic (CIP-1852), real UTxOs from Blockfrost, real signatures, real
+ * Real keys derived from a mnemonic (CIP-1852), real UTxOs from Blockfrost or Demeter, real signatures, real
  * submission. It behaves like a real CIP-30 wallet on purpose:
  *   - getUtxos returns the FULL paginated UTxO set (no hidden/"parked" collateral),
  *   - it CHAINS like Eternl/Lace: once it has submitted a tx, getUtxos (and getBalance, and the
@@ -23,7 +23,10 @@ const HARDENED = 0x80000000;
 export interface LiveWalletConfig {
     mnemonic: string;
     network: LiveNetwork;
-    blockfrostApiKey: string;
+    /** Hosted Blockfrost project key. Unused when `demeterBlockfrostApiKey` is given. */
+    blockfrostApiKey?: string;
+    /** Demeter REST port key for this network: the wallet then reads and submits there only. */
+    demeterBlockfrostApiKey?: string;
     /** CIP-1852 account index (m/1852'/1815'/<account>'). Separate suites should use separate accounts so they never contend for UTxOs. */
     accountIndex?: number;
     /** When set, every submitted signed tx is written here for post-mortem. */
@@ -98,7 +101,12 @@ const loadSdk = () => {
 
 export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWallet> => {
     const { Cardano, Serialization, Crypto, bip39 } = await loadSdk();
-    const access = { network: config.network, blockfrostApiKey: config.blockfrostApiKey, fetchFn: config.fetchFn };
+    const access = {
+        network: config.network,
+        blockfrostApiKey: config.blockfrostApiKey,
+        demeterBlockfrostApiKey: config.demeterBlockfrostApiKey,
+        fetchFn: config.fetchFn
+    };
     const networkId = config.network === 'mainnet' ? 1 : 0;
     const account = config.accountIndex ?? 0;
 
@@ -192,9 +200,15 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
             view.set(ref, { cbor: utxoToCborHex(u), address: u._sourceAddr ?? address, lovelace: BigInt(u.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0') });
         }
 
-        const appliedSpends = new Set([...applied.values()].flatMap(p => [...p.spends]));
-        for (const ref of appliedSpends) {
-            if (view.has(ref)) throw new Error(`Wallet evidence unknown: applied pending input is still listed as unspent: ${ref}`);
+        for (const [hash, { spends }] of applied) {
+            const listed = [...spends].find((ref) => view.has(ref));
+            if (!listed) continue;
+            // Demeter caches an address listing for up to 20 seconds, so it can lag the transaction lookup: the receipt stays
+            // pending, and the overlay keeps hiding the spent input, until the listing catches up.
+            if (config.demeterBlockfrostApiKey === undefined) {
+                throw new Error(`Wallet evidence unknown: applied pending input is still listed as unspent: ${listed}`);
+            }
+            applied.delete(hash);
         }
         const spent = new Set([...snapshot.values()].flatMap(p => [...p.spends]));
         for (const ref of spent) view.delete(ref);

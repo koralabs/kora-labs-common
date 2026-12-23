@@ -3,7 +3,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Blockfrost } from './Blockfrost';
-import { Koios } from './Koios';
+import { Koios, ConsumerUnknownError } from './Koios';
 import { ChainProviderFailover } from '../failover/ChainProviderFailover';
 import { buildChainProviders } from '../config';
 import { protocolParametersFromChain } from '../../txBuild/blockfrost';
@@ -152,7 +152,7 @@ describe('getTxOutputConsumer', () => {
         // 60 unrelated txs precede the consumer, plus the order tx itself (same-block chaining is inclusive)
         const others = Array.from({ length: 60 }, (_, i) => i.toString(16).padStart(64, '0'));
         on('/address_txs', (url, body) => {
-            expect(new URL(url).searchParams.get('order')).toBe('block_height.asc');
+            expect(new URL(url).searchParams.get('order')).toBe('block_height.asc,tx_hash.asc');
             expect(body).toEqual({ _addresses: [ADDR], _after_block_height: 4694612 });
             return { body: [TX, ...others, CONSUMER].map((tx_hash) => ({ tx_hash })) };
         });
@@ -170,6 +170,64 @@ describe('getTxOutputConsumer', () => {
         expect(await koios.getTxOutputConsumer(TX, 1)).toBeNull();
         await expect(koios.getTxOutputConsumer(TX, 9)).rejects.toMatchObject({ status: 404 });
     });
+
+    // A busy address is read page by page, only as far as the consumer, and never past a fixed, counted bound.
+    it('Koios: pages the history up to 5,000 txs, and past that says the consumer is unknown, not unspent or absent', async () => {
+        // The address history, oldest first; the output's own tx is its first row, as the inclusive block filter returns it.
+        const history = (consumerAt: number) => Array.from({ length: 6000 }, (_, i) => (i === 0 ? TX : i === consumerAt ? CONSUMER : i.toString(16).padStart(64, '0')));
+        let txs: string[] = [];
+        on('/utxo_info', () => ({ body: [{ ...koiosRow(0), is_spent: true }] }));
+        on('/address_txs', (url) => {
+            const query = new URL(url).searchParams;
+            const offset = Number(query.get('offset'));
+            return { body: txs.slice(offset, offset + Number(query.get('limit'))).map((tx_hash) => ({ tx_hash })) };
+        });
+        on('/tx_info', (_, body) => ({
+            body: body._tx_hashes.map((h: string) => ({ tx_hash: h, outputs: [], inputs: h === CONSUMER ? [{ tx_hash: TX, tx_index: 0 }] : [] }))
+        }));
+        const pages = () => calls.filter((c) => c.url.includes('/address_txs')).length;
+
+        txs = history(1100); // past the first page: stops at the third batch of the second
+        expect(await new Koios(cfg).getTxOutputConsumer(TX, 0)).toBe(CONSUMER);
+        expect([pages(), calls.length]).toEqual([2, 26]);
+
+        calls.length = 0;
+        txs = history(4999); // the last tx inside the bound
+        expect(await new Koios(cfg).getTxOutputConsumer(TX, 0)).toBe(CONSUMER);
+        expect([pages(), calls.length]).toEqual([5, 106]);
+
+        calls.length = 0;
+        txs = history(5000); // one past it
+        const error = await new Koios(cfg).getTxOutputConsumer(TX, 0).then(
+            (value) => { throw new Error(`resolved ${value}`); },
+            (e) => e
+        );
+        expect(error).toBeInstanceOf(ConsumerUnknownError);
+        expect(error.status).toBeUndefined();
+        expect([pages(), calls.length]).toEqual([5, 106]);
+    }, 120_000); // 238 requests at the transport's real 5/s pace
+
+    // Failure caught: a wait stated mid-walk being ignored, or the walk restarting from the first page.
+    it('Koios: a wait stated between pages is honored before the next page is read', async () => {
+        on('/utxo_info', () => ({ body: [{ ...koiosRow(0), is_spent: true }] }));
+        let limitedAt = 0, resumedAt = 0;
+        on('/address_txs', (url) => {
+            const offset = Number(new URL(url).searchParams.get('offset'));
+            if (offset === 0) return { body: Array.from({ length: 1000 }, (_, i) => ({ tx_hash: i.toString(16).padStart(64, '0') })) };
+            if (!limitedAt) {
+                limitedAt = Date.now();
+                return { status: 429, headers: { 'retry-after': '1' }, body: {} };
+            }
+            resumedAt = Date.now();
+            return { body: [{ tx_hash: CONSUMER }] };
+        });
+        on('/tx_info', (_, body) => ({
+            body: body._tx_hashes.map((h: string) => ({ tx_hash: h, outputs: [], inputs: h === CONSUMER ? [{ tx_hash: TX, tx_index: 0 }] : [] }))
+        }));
+        expect(await new Koios(cfg).getTxOutputConsumer(TX, 0)).toBe(CONSUMER);
+        expect(resumedAt - limitedAt).toBeGreaterThanOrEqual(950);
+        expect(calls.filter((c) => c.url.includes('offset=0&'))).toHaveLength(1);
+    }, 30_000);
 
     it('Koios: an unspent answer must identify the requested output and explicitly report its state', async () => {
         const row = koiosRow(0);

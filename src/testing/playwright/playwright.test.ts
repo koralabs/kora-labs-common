@@ -32,6 +32,13 @@ describe('env', () => {
         expect(env.chain).toEqual({ network: 'preprod', blockfrostApiKey: 'from-env' });
     });
 
+    it('loadLiveEnv: a Demeter key selects Demeter, and the hosted key is then neither needed nor passed on', () => {
+        const env = loadLiveEnv({ files: [local], env: { DEMETER_BLOCKFROST_API_KEY: 'dmtr', E2E_LIVE_NETWORK: 'preprod' } });
+        expect(env.chain).toEqual({ network: 'preprod', demeterBlockfrostApiKey: 'dmtr' });
+        expect([env.blockfrostApiKey, env.demeterBlockfrostApiKey]).toEqual(['', 'dmtr']);
+        expect(loadLiveEnv({ files: [local, shared], env: {} }).chain).toEqual({ network: 'preprod', blockfrostApiKey: 'bf-key' });
+    });
+
     it('loadLiveEnv fails loud on missing configuration and bad values', () => {
         expect(() => loadLiveEnv({ env: {} })).toThrow('E2E_LIVE_BLOCKFROST_API_KEY is not configured');
         expect(() => loadLiveEnv({ files: [shared], env: {}, network: 'devnet' })).toThrow('unknown network "devnet"');
