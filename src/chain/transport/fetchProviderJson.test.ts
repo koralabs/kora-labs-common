@@ -383,6 +383,32 @@ describe('replayPolicy never', () => {
         else expect([outcome instanceof RateLimitedError, (outcome as { status?: number }).status]).toEqual([false, status]);
     });
 
+    // A provider can lose an acknowledgement after dispatch. Removing the catch-path policy guard
+    // resends with the normal retry budget, even though no valid response was observed.
+    it('does not resend after a lost acknowledgement with a positive retry budget', async () => {
+        const fetcher = jest.fn(async () => { throw new Error('socket hang up'); });
+        await expect(fetchProviderJson({ provider: 'Blockfrost', url: 'https://x', method: 'POST',
+            rateLimitKey: 'never-lost-ack', replayPolicy: 'never', maxRetries: 1, retryBaseDelayMs: 0, fetcher
+        })).rejects.toThrow('socket hang up');
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    // Wrongly classifying a gateway 503 as a pre-dispatch 429 could release an accepted transaction.
+    // Removing the HTTP-status check misclassifies the first case; ignoring recorded waits sends the probe early.
+    it.each([
+        [503, '{"status_code":429,"error":"Too Many Requests"}', false],
+        [429, 'proxy rate limit', true]
+    ] as const)('retains HTTP %i outcome and its wait for later calls', async (status, body, isRateLimit) => {
+        const fetcher = jest.fn(async () => jsonResponse(status, body, false, { 'retry-after': '60' }));
+        const options = { provider: 'Blockfrost', url: 'https://x', rateLimitKey: `never-http-${status}`, maxRateLimitWaitMs: 0,
+            fetcher } as const;
+        const outcome = await fetchProviderJson({ ...options, method: 'POST', replayPolicy: 'never' }).catch((error: unknown) => error);
+        expect(outcome instanceof RateLimitedError).toBe(isRateLimit);
+        if (!isRateLimit) expect(outcome).toMatchObject({ httpStatus: 503, status: 429 });
+        await expect(fetchProviderJson({ ...options, method: 'GET' })).rejects.toBeInstanceOf(RateLimitedError);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
     it('is what stops the resend: maxRetries 0 alone sends the request again', async () => {
         expect(await send(503, '0', 'replayed')).toEqual({ calls: 2, outcome: 'hash' });
     });

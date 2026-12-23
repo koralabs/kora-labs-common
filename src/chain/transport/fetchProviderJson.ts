@@ -417,7 +417,8 @@ export const fetchProviderJson = async <T>({
             const { response, statedWait } = observed;
             const { text: responseText, parsed, parseError } = observed.body;
 
-            if (parseError && responseText && !(honorNonJson429 && response.status === 429 && statedWait)) {
+            const hasHttpRateLimit = response.status === 429 && statedWait;
+            if (parseError && responseText && !((honorNonJson429 || replayPolicy === 'never') && hasHttpRateLimit)) {
                 throw createProviderError({
                     provider,
                     status: response.status,
@@ -459,8 +460,8 @@ export const fetchProviderJson = async <T>({
         const { waitMs, error } = rateLimited;
         if (waitMs === null) throw error;
         if (replayPolicy === 'never') {
-            // Only a 429 says the request was not processed; anything else stays the ambiguous answer it was.
-            if ((error as { status?: number }).status === 429) throw new RateLimitedError(rateLimitKey, waitMs, error.message);
+            // A payload status is not evidence the gateway refused to dispatch a submit.
+            if (observedProviderHttpStatus(error) === 429) throw new RateLimitedError(rateLimitKey, waitMs, error.message);
             throw error;
         }
         // Sitting out a stated wait is not a blind retry, so it does not spend `maxRetries` — but it is bounded.
