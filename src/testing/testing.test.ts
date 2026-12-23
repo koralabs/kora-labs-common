@@ -122,14 +122,15 @@ describe('createLiveWallet', () => {
         await expect(wallet.call('signTx', reordered)).rejects.toThrow('CBOR is not canonical');
     });
 
-    it('submits to Blockfrost, retries transient errors, and surfaces permanent rejections', async () => {
+    it('submits to Blockfrost once, and surfaces transient errors and permanent rejections', async () => {
         let attempts = 0;
         const txId = txHashFromCbor(unsignedTx());
         const flaky: Route = (url) => (url.endsWith('/tx/submit') ? (++attempts === 1 ? { status: 503, body: 'busy' } : { status: 200, body: `"${txId}"` }) : undefined);
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(flaky) });
-        await expect(wallet.call('submitTx', unsignedTx())).resolves.toBe(txId);
-        expect(attempts).toBe(2);
-        expect(wallet.submittedTxHashes).toEqual([txId]);
+        // Sent once: a second send of an accepted transaction would be answered as a rejection.
+        await expect(wallet.call('submitTx', unsignedTx())).rejects.toThrow('Submit failed: 503');
+        expect(attempts).toBe(1);
+        expect(wallet.submittedTxHashes).toEqual([]);
 
         const rejecting = await createLiveWallet({
             mnemonic: MNEMONIC,

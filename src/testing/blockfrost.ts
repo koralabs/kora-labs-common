@@ -7,7 +7,6 @@
  */
 import { assertDemeterKeyNetwork, demeterRest } from '../chain/providers/Blockfrost';
 import { fetchProviderJson, observedProviderHttpStatus, ProviderRequestOptions } from '../chain/transport/fetchProviderJson';
-import { waitForRateLimit } from '../chain/transport/rateLimit';
 
 export type LiveNetwork = 'preview' | 'preprod' | 'mainnet';
 
@@ -29,9 +28,6 @@ const request = async <T>(access: BlockfrostAccess, path: string, init: { method
     const demeter = access.demeterBlockfrostApiKey === undefined ? undefined : demeterRest(access.network, access.demeterBlockfrostApiKey);
     if (!demeter && !access.blockfrostApiKey) throw new Error('No Blockfrost key: pass demeterBlockfrostApiKey (or a hosted blockfrostApiKey)');
     if (demeter) await assertDemeterKeyNetwork(demeter, fetcher);
-    // A Demeter submit is sent once: wait out any hold first, then no stated wait, however short, leads to a resend.
-    const once = demeter !== undefined && method === 'POST';
-    if (once) await waitForRateLimit(demeter.rateLimitKey, 30_000);
     return fetchProviderJson<T>({
         provider: demeter?.provider ?? 'Blockfrost',
         url: `${demeter?.baseUrl ?? blockfrostBaseUrl(access.network)}${path}`,
@@ -44,7 +40,8 @@ const request = async <T>(access: BlockfrostAccess, path: string, init: { method
         honorNonJson429: method === 'GET',
         fetcher,
         ...(demeter ? { rateLimitKey: demeter.rateLimitKey } : {}),
-        ...(once ? { maxRetries: 0, maxRateLimitWaitMs: -1 } : {})
+        // A submit is sent once, on either provider.
+        ...(method === 'POST' ? { maxRetries: 0, replayPolicy: 'never' as const } : {})
     });
 };
 

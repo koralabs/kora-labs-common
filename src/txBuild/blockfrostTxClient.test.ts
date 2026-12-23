@@ -269,3 +269,19 @@ describe('BlockfrostTxClient on Demeter', () => {
         expect(blank.calls).toHaveLength(0);
     });
 });
+
+// Failure caught: a hosted submit resent after a stated wait, then answered "inputs spent" for an accepted transaction.
+it('sends a hosted submit once after a 503 that states a zero wait', async () => {
+    resetRateLimits();
+    let posts = 0;
+    const client = new BlockfrostTxClient({
+        network: 'preprod', blockfrostApiKey: 'preprod-key',
+        fetcher: (async () => {
+            posts++;
+            return { ok: false, status: 503, statusText: '', headers: { get: (n: string) => (n.toLowerCase() === 'retry-after' ? '0' : null) }, text: async () => '' };
+        }) as never
+    });
+    await expect(client.submitTx('84a1')).rejects.toMatchObject({ status: 503 });
+    expect(posts).toBe(1);
+});
+

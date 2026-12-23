@@ -356,3 +356,42 @@ describe('shared raw Response transport', () => {
         expect((await second).statedWait).toBe(false);
     });
 });
+
+// Invariant: replayPolicy 'never' dispatches once. Failure caught: an accepted submit sent again and then reported as
+// rejected (a wait of zero seconds is a stated wait too). Each case resends if the option is ignored.
+describe('replayPolicy never', () => {
+    const send = async (status: number, wait: string, key: string, extra: object = {}) => {
+        let calls = 0;
+        const fetcher = async () => {
+            calls++;
+            return calls === 1
+                ? jsonResponse(status, '', false, { 'retry-after': wait })
+                : jsonResponse(200, '"hash"');
+        };
+        const outcome = await fetchProviderJson<string>({
+            provider: 'Blockfrost', url: 'https://x', method: 'POST', maxRps: 1000, rateLimitKey: key, maxRetries: 0, fetcher, ...extra
+        }).then((value) => value, (error) => error);
+        return { calls, outcome };
+    };
+
+    it.each([[429, '0'], [503, '0'], [503, '1'], [425, '0']])('sends once after HTTP %i with Retry-After %s', async (status, wait) => {
+        const { calls, outcome } = await send(status, wait, `never-${status}-${wait}`, { replayPolicy: 'never' });
+        expect(calls).toBe(1);
+        expect(outcome).toBeInstanceOf(Error);
+        // Only a 429 says nothing was processed.
+        if (status === 429) expect(outcome).toBeInstanceOf(RateLimitedError);
+        else expect([outcome instanceof RateLimitedError, (outcome as { status?: number }).status]).toEqual([false, status]);
+    });
+
+    it('is what stops the resend: maxRetries 0 alone sends the request again', async () => {
+        expect(await send(503, '0', 'replayed')).toEqual({ calls: 2, outcome: 'hash' });
+    });
+
+    it('refuses an option or policy it does not implement, before sending anything', async () => {
+        for (const extra of [{ retryPolicy: 'never' }, { replayPolicy: 'once' }]) {
+            const { calls, outcome } = await send(503, '0', 'unknown-option', extra);
+            expect(calls).toBe(0);
+            expect((outcome as Error).message).toMatch(/unknown (option retryPolicy|replayPolicy once)/);
+        }
+    });
+});

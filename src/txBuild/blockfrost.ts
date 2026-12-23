@@ -5,7 +5,6 @@
 import { Cardano, Serialization } from '@cardano-sdk/core';
 import { assertDemeterKeyNetwork, demeterRest } from '../chain/providers/Blockfrost';
 import { fetchProviderJson, ProviderRequestOptions } from '../chain/transport/fetchProviderJson';
-import { waitForRateLimit } from '../chain/transport/rateLimit';
 import { ChainProtocolParameters } from '../chain/failover/interfaces';
 import { ExUnits, ratio } from './fees';
 import { localEvaluator } from './scalus';
@@ -132,11 +131,7 @@ export class BlockfrostTxClient {
 
     private async request<T>(path: string, init: { method?: string; body?: string | Uint8Array; contentType?: string } = {}): Promise<T> {
         const demeter = this.demeter();
-        if (demeter) {
-            await assertDemeterKeyNetwork(demeter, this.config.fetcher);
-            // A Demeter submit is sent once: wait out any hold first, then no stated wait, however short, leads to a resend.
-            if (init.method === 'POST') await waitForRateLimit(demeter.rateLimitKey, 30_000);
-        }
+        if (demeter) await assertDemeterKeyNetwork(demeter, this.config.fetcher);
         return fetchProviderJson<T>({
             provider: demeter?.provider ?? 'Blockfrost',
             url: `${demeter?.baseUrl ?? this.host}/${path.replace(/^\//, '')}`,
@@ -150,7 +145,8 @@ export class BlockfrostTxClient {
             ...(demeter ? { rateLimitKey: demeter.rateLimitKey } : {}),
             // Submission/evaluation are not idempotent-safe to blind-retry on 5xx; rate limits are still honored.
             ...(init.method === 'POST' ? { maxRetries: 0 } : {}),
-            ...(demeter && init.method === 'POST' ? { maxRateLimitWaitMs: -1 } : {})
+            // A submit is sent once, on either provider.
+            ...(path === 'tx/submit' ? { replayPolicy: 'never' as const } : {})
         });
     }
 
