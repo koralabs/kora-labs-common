@@ -186,3 +186,37 @@ describe('chain reads', () => {
         expect(await fetchTxPlacement(chain, HASH)).toEqual({ blockHeight: 10, blockTime: 99, index: 3 });
     });
 });
+
+describe('on-chain reads on Demeter', () => {
+    const DEMETER = 'https://cardano-preprod.blockfrost-m1.dmtr.host';
+    const demeter = (key: string, routes: Record<string, unknown>, magic = 1) => {
+        const paths: string[] = [];
+        const chain = {
+            network: 'preprod' as const,
+            demeterBlockfrostApiKey: key,
+            fetchFn: (async (url: string, init?: RequestInit) => {
+                expect(String(url).startsWith(`${DEMETER}/`)).toBe(true);
+                expect((init?.headers as Record<string, string>)['dmtr-api-key']).toBe(key);
+                const path = String(url).slice(DEMETER.length);
+                paths.push(path);
+                if (path === '/genesis') return Response.json({ network_magic: magic });
+                return path in routes ? Response.json(routes[path]) : new Response('{}', { status: 404 });
+            }) as typeof fetch
+        };
+        return { chain, paths };
+    };
+
+    it('reads Demeter, proving the key\'s network once, and requires Demeter to say whether an output was consumed', async () => {
+        const { chain, paths } = demeter('dmtr-reads', { [`/txs/${HASH}/utxos`]: { outputs: [out(0, { consumed_by_tx: 'ee'.repeat(32) }), out(1)] } });
+        expect(await waitForOutputConsumed(chain, HASH, 0, 0)).toBe('ee'.repeat(32));
+        await expect(waitForOutputConsumed(chain, HASH, 1, 0)).rejects.toThrow('lacks consumed_by_tx');
+        expect(paths).toEqual(['/genesis', `/txs/${HASH}/utxos`, `/txs/${HASH}/utxos`]);
+    });
+
+    // A key for another network answers 404 for this network's assets, which would read as "burned" or "absent".
+    it('refuses a key of another network before any absence can be read', async () => {
+        const { chain, paths } = demeter('dmtr-preview-key', {}, 2);
+        await expect(blockfrostGet(chain, '/assets/unit')).rejects.toThrow(/does not serve preprod/);
+        expect(paths).toEqual(['/genesis']);
+    });
+});

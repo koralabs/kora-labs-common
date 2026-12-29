@@ -31,6 +31,23 @@ interface KoiosTxOutput {
 const KOIOS_PAGE = 1000;
 /** Tx hashes per tx_info request when scanning for an output's consumer. */
 const TX_INFO_BATCH = 50;
+/**
+ * Pages of KOIOS_PAGE address txs a consumer search reads before giving up, so 5,000 txs and at most 106 requests
+ * (1 utxo_info + 5 x (1 address_txs + 20 tx_info)). The busiest address searched, HAL's Mainnet orders script,
+ * held 1,140 txs in December 2026.
+ */
+const CONSUMER_PAGES = 5;
+
+/**
+ * Koios knows the output is spent but the bounded search did not reach the spender. It is not an absence: it carries no `status`,
+ * and the output is not unspent.
+ */
+export class ConsumerUnknownError extends Error {
+    constructor(ref: string, address: string) {
+        super(`Koios: the consumer of ${ref} is unknown: not among the first ${CONSUMER_PAGES * KOIOS_PAGE} transactions at ${address} from its block`);
+        this.name = 'ConsumerUnknownError';
+    }
+}
 
 interface KoiosTx {
     tx_hash: string;
@@ -413,11 +430,11 @@ export class Koios implements ChainProvider {
         }
         if (utxo.is_spent === false) return null;
 
-        // Koios has no spent-by index: scan the txs touching the output's address from its block on
-        // (inclusive: a chained spend can land in the same block) for the one that consumes it.
-        for (let offset = 0; ; offset += KOIOS_PAGE) {
+        // Koios has no spent-by index: walk the txs touching the output's address from its block on (inclusive: a chained
+        // spend can land in the same block), page by page, oldest first, stopping at the one that consumes it.
+        for (let page = 0; page < CONSUMER_PAGES; page++) {
             const txs = await this.fetchKoios<{ tx_hash: string }[]>(
-                `/address_txs?order=block_height.asc&offset=${offset}&limit=${KOIOS_PAGE}`,
+                `/address_txs?order=block_height.asc,tx_hash.asc&offset=${page * KOIOS_PAGE}&limit=${KOIOS_PAGE}`,
                 'POST',
                 JSON.stringify({ _addresses: [utxo.address], _after_block_height: utxo.block_height })
             );
@@ -431,9 +448,9 @@ export class Koios implements ChainProvider {
                 const consumer = infos.find((t) => t.inputs?.some((input) => input.tx_hash === txHash && input.tx_index === outputIndex));
                 if (consumer) return consumer.tx_hash;
             }
-            if (txs.length < KOIOS_PAGE) break;
+            if (txs.length < KOIOS_PAGE) throw new Error(`Koios reports ${ref} spent but no tx at ${utxo.address} consumes it`);
         }
-        throw new Error(`Koios reports ${ref} spent but no tx at ${utxo.address} consumes it`);
+        throw new ConsumerUnknownError(ref, utxo.address);
     }
 
     async getAssetOnchainMetadata(policyId: string, hex: string): Promise<Record<string, unknown> | null> {

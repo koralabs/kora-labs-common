@@ -47,6 +47,7 @@ Multiple services in the Handles ecosystem need the same core behavior (address 
 
 ### Shared Live Browser Test Harness
 - Share live CIP-30 suite configuration, preflight, proof gates and evidence through the testing subpaths.
+- Script-transaction tooling and live suites can run on Demeter's REST port instead of hosted Blockfrost, by explicit key, with no fallback between them.
 - Each executing scope must prove its required on-chain effects during that attempt; failed later verification invalidates an earlier proof.
 - Completed scope evidence requires both a success screenshot and a recorded video.
 - Payment credential reads reject unsupported or malformed addresses; script address construction rejects invalid hashes and networks.

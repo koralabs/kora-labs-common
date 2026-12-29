@@ -122,14 +122,15 @@ describe('createLiveWallet', () => {
         await expect(wallet.call('signTx', reordered)).rejects.toThrow('CBOR is not canonical');
     });
 
-    it('submits to Blockfrost, retries transient errors, and surfaces permanent rejections', async () => {
+    it('submits to Blockfrost once, and surfaces transient errors and permanent rejections', async () => {
         let attempts = 0;
         const txId = txHashFromCbor(unsignedTx());
         const flaky: Route = (url) => (url.endsWith('/tx/submit') ? (++attempts === 1 ? { status: 503, body: 'busy' } : { status: 200, body: `"${txId}"` }) : undefined);
         const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', blockfrostApiKey: 'k', fetchFn: fakeFetch(flaky) });
-        await expect(wallet.call('submitTx', unsignedTx())).resolves.toBe(txId);
-        expect(attempts).toBe(2);
-        expect(wallet.submittedTxHashes).toEqual([txId]);
+        // Sent once: a second send of an accepted transaction would be answered as a rejection.
+        await expect(wallet.call('submitTx', unsignedTx())).rejects.toThrow('Submit failed: 503');
+        expect(attempts).toBe(1);
+        expect(wallet.submittedTxHashes).toEqual([]);
 
         const rejecting = await createLiveWallet({
             mnemonic: MNEMONIC,
@@ -452,5 +453,79 @@ describe('on-chain assertions', () => {
         expect(utxoPolls).toBe(3);
         const neverReadable: Route = (url) => (url.endsWith('/txs/t4') ? { status: 200, body: { block: 'b4', valid_contract: true } } : undefined);
         await expect(waitForTxConfirmation(chain(neverReadable), 't4', 20, 1)).resolves.toEqual({ confirmed: false });
+    });
+});
+
+describe('the harness on Demeter', () => {
+    const DEMETER = 'https://cardano-preview.blockfrost-m1.dmtr.host';
+    const A = 'a1'.repeat(32);
+    afterEach(() => resetRateLimits());
+
+    // Fake Demeter at the network boundary; `submit` answers POST /tx/submit and `listed` is the (possibly cached) address listing.
+    const demeter = (submit: (body: string) => Response) => {
+        const calls: { method: string; url: string; headers: Record<string, string> }[] = [];
+        const state = { listed: [utxo(A, 0, 10_000_000)], inBlock: new Set<string>() };
+        const fetchFn = (async (input: string, init?: RequestInit) => {
+            const url = String(input);
+            calls.push({ method: init?.method ?? 'GET', url, headers: init?.headers as Record<string, string> });
+            const path = url.slice(DEMETER.length);
+            if (path === '/genesis') return Response.json({ network_magic: 2 });
+            if (init?.method === 'POST') return submit(Buffer.from(init.body as Uint8Array).toString('hex'));
+            const tx = /^\/txs\/([0-9a-f]{64})$/.exec(path);
+            if (tx && state.inBlock.has(tx[1])) return Response.json({ hash: tx[1], valid_contract: true });
+            if (path.startsWith('/addresses/addr_test1q') && path.includes('page=1')) return Response.json(state.listed);
+            return new Response('{}', { status: 404 });
+        }) as typeof fetch;
+        return { fetchFn, calls, state };
+    };
+    const spend = () =>
+        Serialization.Transaction.fromCore({
+            id: '0'.repeat(64),
+            body: { inputs: [{ txId: A, index: 0 }], outputs: [{ address: Cardano.PaymentAddress(CIP19_ENTERPRISE_ADDRESS), value: { coins: BigInt(2_000_000) } }], fee: BigInt(170_000) },
+            witness: { signatures: new Map() },
+            isValid: true
+        } as unknown as Cardano.Tx).toCbor() as string;
+
+    it('reads and submits on Demeter only, and keeps a confirmed spend hidden while the cached listing lags', async () => {
+        const fake = demeter((body) => Response.json(txHashFromCbor(body)));
+        const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', demeterBlockfrostApiKey: 'dmtr-wallet', fetchFn: fake.fetchFn });
+        const txHash = (await wallet.call('submitTx', spend())) as string;
+        fake.state.inBlock.add(txHash);
+        // The transaction is in a block, but the listing still shows its input: neither an error nor a spendable input.
+        expect(await wallet.call('getUtxos')).toEqual([]);
+        expect(wallet.pendingTxHashes()).toEqual([txHash]);
+        fake.state.listed = [];
+        expect(await wallet.call('getUtxos')).toEqual([]);
+        expect(wallet.pendingTxHashes()).toEqual([]);
+        expect(fake.calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`${DEMETER}/tx/submit`]);
+        for (const call of fake.calls) {
+            expect(call.url.startsWith(`${DEMETER}/`)).toBe(true);
+            expect(call.headers['dmtr-api-key']).toBe('dmtr-wallet');
+            expect(call.headers.project_id).toBeUndefined();
+        }
+    });
+
+    it('never resends a submit, and surfaces the wait or the rejection', async () => {
+        for (const [key, reply, expected] of [
+            ['dmtr-429', () => new Response('', { status: 429, headers: { 'retry-after': '0' } }), /Rate limited|429/],
+            ['dmtr-503', () => new Response('', { status: 503 }), /Submit failed: 503/],
+            ['dmtr-400', () => Response.json({ status_code: 400, error: 'Bad Request', message: 'BadInputsUTxO' }, { status: 400 }), /Submit failed: 400 BadInputsUTxO/]
+        ] as const) {
+            resetRateLimits();
+            const fake = demeter(reply);
+            const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', demeterBlockfrostApiKey: key, fetchFn: fake.fetchFn });
+            await expect(wallet.call('submitTx', spend())).rejects.toThrow(expected);
+            expect(fake.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+            expect(wallet.pendingTxHashes()).toEqual([]);
+        }
+    });
+
+    it('refuses to run with no usable key rather than calling hosted', async () => {
+        const fake = demeter(() => new Response('', { status: 500 }));
+        for (const config of [{ demeterBlockfrostApiKey: '' }, { blockfrostApiKey: '' }]) {
+            const wallet = await createLiveWallet({ mnemonic: MNEMONIC, network: 'preview', fetchFn: fake.fetchFn, ...config });
+            await expect(wallet.call('getUtxos')).rejects.toThrow(/DEMETER_BLOCKFROST_API_KEY is required|No Blockfrost key/);
+        }
+        expect(fake.calls).toHaveLength(0);
     });
 });

@@ -1,7 +1,8 @@
 /**
- * On-chain EFFECT assertions for live journey suites. Chain truth via Blockfrost — never the
- * indexer or the UI. Each assertion throws on mismatch so the calling scope fails. Blockfrost is
- * reached through the shared rate-limited transport (./blockfrost).
+ * On-chain EFFECT assertions for live journey suites. Chain truth via a Blockfrost-format provider
+ * (hosted Blockfrost or Demeter, see ./blockfrost) — never the indexer or the UI. Each assertion
+ * throws on mismatch so the calling scope fails. Demeter caches transaction responses for up to a few
+ * minutes and can take up to ten to show a new one, so give waits that much time.
  */
 import { bech32 } from 'bech32';
 import cbor from 'cbor';
@@ -54,7 +55,12 @@ export interface TxConfirmation {
  * after "confirmed" failed), so "confirmed" means every follow-up read of the tx will answer.
  * A tx in a block with `valid_contract: false` is NOT a success.
  */
-export const waitForTxConfirmation = async (chain: ChainConfig, txHash: string, timeoutMs = 180_000, pollMs = 5_000): Promise<TxConfirmation> => {
+export const waitForTxConfirmation = async (
+    chain: ChainConfig,
+    txHash: string,
+    timeoutMs = chain.demeterBlockfrostApiKey === undefined ? 180_000 : 600_000,
+    pollMs = 5_000
+): Promise<TxConfirmation> => {
     const start = Date.now();
     // A transient provider failure is another poll; a rate limit too long to sit out is returned.
     const poll = <T>(path: string) =>
@@ -83,6 +89,7 @@ export const waitForOutputConsumed = async (
         const utxos = await fetchTxUtxos(chain, txHash);
         const out = utxos.outputs.find((o) => o.output_index === outputIndex);
         if (!out) throw new Error(`onChain: ${txHash}#${outputIndex} does not exist`);
+        if (chain.demeterBlockfrostApiKey !== undefined && out.consumed_by_tx === undefined) throw new Error('onChain: Demeter output lacks consumed_by_tx');
         if (out.consumed_by_tx) return out.consumed_by_tx;
         if (Date.now() - start >= timeoutMs) return null;
         await new Promise((r) => setTimeout(r, pollMs));

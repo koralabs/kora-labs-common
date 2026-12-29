@@ -95,6 +95,12 @@ export interface ProviderRequestOptions {
     fetcher?: ProviderFetcher;
     /** Observe status and headers only after provider-level success. */
     onSuccessResponse?: (response: RateLimitResponse) => void;
+    /**
+     * `'never'`: the request is dispatched at most once, whatever `maxRetries` says and however short a stated wait is.
+     * Use it for submits: a resend of an accepted transaction is answered as a rejection. A stated wait is still recorded
+     * and honored by later calls. A 429 surfaces as `RateLimitedError`; any other answer keeps its own status.
+     */
+    replayPolicy?: 'never';
 }
 
 const DEFAULT_MAX_RPS = 5;
@@ -371,6 +377,7 @@ export const fetchRateLimitedResponse = <R extends RateLimitResponse>({
 const defaultFetch: ProviderFetcher = (url, init) => (globalThis as any).fetch(url, init);
 
 export const fetchProviderJson = async <T>({
+    replayPolicy,
     provider,
     url,
     method = 'GET',
@@ -384,8 +391,13 @@ export const fetchProviderJson = async <T>({
     maxRateLimitWaitMs = DEFAULT_MAX_RATE_LIMIT_WAIT_MS,
     honorNonJson429 = false,
     fetcher = defaultFetch,
-    onSuccessResponse
+    onSuccessResponse,
+    ...unknown
 }: ProviderRequestOptions): Promise<T> => {
+    // An option this version does not implement must not be dropped quietly: a caller relies on it (a spread hides it from
+    // the type check).
+    if (Object.keys(unknown).length) throw new Error(`fetchProviderJson: unknown option ${Object.keys(unknown).join(', ')}`);
+    if (replayPolicy !== undefined && replayPolicy !== 'never') throw new Error(`fetchProviderJson: unknown replayPolicy ${replayPolicy}`);
     let attempt = 0;
     let rateLimitWaits = 0;
 
@@ -405,7 +417,8 @@ export const fetchProviderJson = async <T>({
             const { response, statedWait } = observed;
             const { text: responseText, parsed, parseError } = observed.body;
 
-            if (parseError && responseText && !(honorNonJson429 && response.status === 429 && statedWait)) {
+            const hasHttpRateLimit = response.status === 429 && statedWait;
+            if (parseError && responseText && !((honorNonJson429 || replayPolicy === 'never') && hasHttpRateLimit)) {
                 throw createProviderError({
                     provider,
                     status: response.status,
@@ -435,7 +448,7 @@ export const fetchProviderJson = async <T>({
         } catch (error: any) {
             // A timed-out non-GET may have been applied upstream; never replay it blindly.
             if (error instanceof RequestTimeoutError && method.toUpperCase() !== 'GET') throw error;
-            if (error instanceof RateLimitedError || attempt >= maxRetries || !isRetriableError(provider, error)) {
+            if (replayPolicy === 'never' || error instanceof RateLimitedError || attempt >= maxRetries || !isRetriableError(provider, error)) {
                 throw error;
             }
             attempt++;
@@ -446,6 +459,11 @@ export const fetchProviderJson = async <T>({
         // Rate limited: never call again before the stated time; with no stated time, stop.
         const { waitMs, error } = rateLimited;
         if (waitMs === null) throw error;
+        if (replayPolicy === 'never') {
+            // A payload status is not evidence the gateway refused to dispatch a submit.
+            if (observedProviderHttpStatus(error) === 429) throw new RateLimitedError(rateLimitKey, waitMs, error.message);
+            throw error;
+        }
         // Sitting out a stated wait is not a blind retry, so it does not spend `maxRetries` — but it is bounded.
         if (++rateLimitWaits > MAX_RATE_LIMIT_WAITS || waitMs > maxRateLimitWaitMs) {
             throw new RateLimitedError(rateLimitKey, waitMs, error.message);

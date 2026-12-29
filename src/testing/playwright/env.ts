@@ -56,16 +56,21 @@ export interface LiveEnvOptions {
 export interface LiveEnv {
     network: LiveNetwork;
     mnemonic: string;
+    /** Blank when the suite runs on Demeter. */
     blockfrostApiKey: string;
+    demeterBlockfrostApiKey?: string;
     accountIndex: number;
-    /** `{ network, blockfrostApiKey }` for the chain reads. */
+    /** `{ network, ...key }` for the chain reads: pass this (or its key) to the shared helpers. */
     chain: BlockfrostAccess;
     get(key: string): string | undefined;
     /** The value, or a thrown error naming where to set it. */
     required(key: string): string;
 }
 
-/** The shared live-suite variables: `E2E_LIVE_NETWORK`, `E2E_LIVE_WALLET_MNEMONIC`, `E2E_LIVE_BLOCKFROST_API_KEY`, and the account index. */
+/**
+ * The shared live-suite variables: `E2E_LIVE_NETWORK`, `E2E_LIVE_WALLET_MNEMONIC`, the account index, and one chain key:
+ * `DEMETER_BLOCKFROST_API_KEY` (the Demeter REST port of that network) or, without it, `E2E_LIVE_BLOCKFROST_API_KEY` (hosted).
+ */
 export const loadLiveEnv = (options: LiveEnvOptions = {}): LiveEnv => {
     const files = options.files ?? [];
     const env = options.env ?? process.env;
@@ -77,7 +82,8 @@ export const loadLiveEnv = (options: LiveEnvOptions = {}): LiveEnv => {
         return value;
     };
     const network = toLiveNetwork(options.network ?? get('E2E_LIVE_NETWORK') ?? 'preview');
-    const blockfrostApiKey = required('E2E_LIVE_BLOCKFROST_API_KEY');
+    const demeterBlockfrostApiKey = get('DEMETER_BLOCKFROST_API_KEY');
+    const blockfrostApiKey = demeterBlockfrostApiKey ? '' : required('E2E_LIVE_BLOCKFROST_API_KEY');
     const accountIndexKey = options.accountIndexKey ?? 'E2E_LIVE_ACCOUNT_INDEX';
     const accountIndex = Number(get(accountIndexKey) ?? options.defaultAccountIndex ?? 0);
     if (!Number.isInteger(accountIndex) || accountIndex < 0) throw new Error(`live suite: ${accountIndexKey} must be a non-negative integer`);
@@ -85,8 +91,9 @@ export const loadLiveEnv = (options: LiveEnvOptions = {}): LiveEnv => {
         network,
         mnemonic: required('E2E_LIVE_WALLET_MNEMONIC'),
         blockfrostApiKey,
+        demeterBlockfrostApiKey,
         accountIndex,
-        chain: { network, blockfrostApiKey },
+        chain: demeterBlockfrostApiKey ? { network, demeterBlockfrostApiKey } : { network, blockfrostApiKey },
         get,
         required
     };
