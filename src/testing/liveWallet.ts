@@ -143,17 +143,41 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
     }
     const pending = new Map<string, PendingTx>();
 
-    const fetchAddressUtxos = async (addr: string): Promise<BlockfrostUtxo[]> => {
+    const fetchAddressUtxos = async (addr: string, seen: Set<string>): Promise<BlockfrostUtxo[]> => {
         const all: BlockfrostUtxo[] = [];
-        for (let page = 1; ; page++) {
-            // null (404) = the address has never been used — an empty set, not an error.
-            const batch = await blockfrostGet<BlockfrostUtxo[]>(access, `/addresses/${addr}/utxos?count=100&page=${page}`);
-            if (!batch) break;
-            for (const u of batch) u._sourceAddr = addr;
-            all.push(...batch);
-            if (batch.length < 100) break;
+        const pageSize = 100;
+        const maxPages = 1000;
+        for (let page = 1; page <= maxPages; page++) {
+            const batch = await blockfrostGet<unknown>(access, `/addresses/${addr}/utxos?count=${pageSize}&page=${page}`);
+            // Blockfrost uses 404 for an address with no history; after a full page it is ambiguous.
+            if (batch === null && page === 1) return all;
+            if (!Array.isArray(batch) || batch.length > pageSize) throw new Error('Incomplete or malformed wallet UTxO page');
+            for (const u of batch) {
+                if (!u || typeof u !== 'object' || typeof u.tx_hash !== 'string' || !/^[0-9a-f]{64}$/.test(u.tx_hash) ||
+                    !Number.isSafeInteger(u.output_index) || u.output_index < 0 || u.output_index > 65535 || !Array.isArray(u.amount) || !u.amount.length ||
+                    (u.data_hash != null && (typeof u.data_hash !== 'string' || !/^[0-9a-f]{64}$/.test(u.data_hash))) ||
+                    (u.inline_datum != null && (typeof u.inline_datum !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(u.inline_datum))) ||
+                    (u.reference_script_hash != null && (typeof u.reference_script_hash !== 'string' || !/^[0-9a-f]{56}$/.test(u.reference_script_hash)))) {
+                    throw new Error('Malformed wallet UTxO');
+                }
+                const units = new Set<string>();
+                for (const amount of u.amount) {
+                    if (!amount || typeof amount.unit !== 'string' ||
+                        (amount.unit !== 'lovelace' && !/^[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}$/.test(amount.unit)) ||
+                        typeof amount.quantity !== 'string' || !/^[1-9][0-9]*$/.test(amount.quantity) || units.has(amount.unit)) {
+                        throw new Error('Malformed wallet UTxO amount');
+                    }
+                    units.add(amount.unit);
+                }
+                if (!units.has('lovelace')) throw new Error('Malformed wallet UTxO amount');
+                const ref = `${u.tx_hash}#${u.output_index}`;
+                if (seen.has(ref)) throw new Error('Duplicate wallet UTxO reference');
+                seen.add(ref);
+                all.push({ ...u, _sourceAddr: addr });
+            }
+            if (batch.length < pageSize) return all;
         }
-        return all;
+        throw new Error('Wallet UTxO pagination limit exceeded');
     };
 
     const originalOutput = async (u: BlockfrostUtxo, parents: Map<string, InstanceType<typeof Serialization.Transaction>>) => {
@@ -189,7 +213,8 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
     /** The wallet's own view: chain UTxOs, minus what its pending txs spent, plus their unspent change. */
     const ownUtxos = async (): Promise<Map<string, OwnUtxo>> => {
         await settlePending();
-        const chainUtxos = [...(await fetchAddressUtxos(address)), ...(await fetchAddressUtxos(enterpriseStakeAddress))];
+        const seen = new Set<string>();
+        const chainUtxos = [...(await fetchAddressUtxos(address, seen)), ...(await fetchAddressUtxos(enterpriseStakeAddress, seen))];
         const spent = new Set([...pending.values()].flatMap((p) => [...p.spends]));
         const view = new Map<string, OwnUtxo>();
         const parents = new Map<string, InstanceType<typeof Serialization.Transaction>>();
