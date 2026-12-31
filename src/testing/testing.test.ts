@@ -293,7 +293,7 @@ describe('createLiveWallet', () => {
             blockfrostApiKey: 'k',
             fetchFn: fakeFetch((url) => (url.endsWith('/tx/submit') ? { status: 400, body: 'BadInputsUTxO' } : undefined))
         });
-        await expect(rejecting.call('submitTx', unsignedTx())).rejects.toThrow('Submit failed: 400 BadInputsUTxO');
+        await expect(rejecting.call('submitTx', unsignedTx())).rejects.toThrow('Submit failed: 400');
         expect(rejecting.submittedTxHashes).toEqual([]);
     });
 
@@ -437,7 +437,7 @@ describe('createLiveWallet chains like a real wallet', () => {
                       : undefined
             )
         });
-        await expect(rejecting.call('submitTx', payTx([`${A}#0`], [[OTHER, 9_830_000]]))).rejects.toThrow('Submit failed: 400 BadInputsUTxO');
+        await expect(rejecting.call('submitTx', payTx([`${A}#0`], [[OTHER, 9_830_000]]))).rejects.toThrow('Submit failed: 400');
         expect(refsOf((await rejecting.call('getUtxos')) as string[])).toEqual([`${A}#0=10000000`]);
         expect(rejecting.submissions).toEqual([]);
     });

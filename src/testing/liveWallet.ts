@@ -17,9 +17,17 @@ import { blake2b } from 'blakejs';
 import { bech32 } from 'bech32';
 import cbor from 'cbor';
 import { assertCanonicalCbor, txHashFromCbor } from '../tx';
-import { blockfrostGet, blockfrostSubmit, LiveNetwork } from './blockfrost';
+import { BlockfrostSubmitError, blockfrostGet, blockfrostSubmit, LiveNetwork } from './blockfrost';
 
 const HARDENED = 0x80000000;
+
+/** A submission failure names only the public body hash, never signed bytes or provider text. */
+export class LiveWalletSubmitError extends Error {
+    constructor(public readonly txHash: string, public readonly status?: number, public readonly retryAfterMs?: number, public readonly rateLimitUnknown = false) {
+        super(`${status === undefined ? 'Submit failed' : `Submit failed: ${status}`} (transaction ${txHash})`);
+        this.name = 'LiveWalletSubmitError';
+    }
+}
 
 export interface LiveWalletConfig {
     mnemonic: string;
@@ -286,9 +294,12 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
 
     const submitTx = async (signedTxCbor: string): Promise<string> => {
         if (typeof signedTxCbor !== 'string' || !/^(?:[0-9a-f]{2})+$/i.test(signedTxCbor)) throw new Error('Invalid signed transaction CBOR');
-        cbor.decodeFirstSync(Buffer.from(signedTxCbor, 'hex'));
-        const expected = txHashFromCbor(signedTxCbor);
-        if (Serialization.Transaction.fromCbor(signedTxCbor as never).getId() !== expected) throw new Error('Signed transaction identity mismatch');
+        let expected: string;
+        try {
+            cbor.decodeFirstSync(Buffer.from(signedTxCbor, 'hex'));
+            expected = txHashFromCbor(signedTxCbor);
+            if (Serialization.Transaction.fromCbor(signedTxCbor as never).getId() !== expected) throw new Error();
+        } catch { throw new Error('Invalid signed transaction CBOR'); }
         if (config.submitDumpDir) {
             const fs = await import('node:fs');
             const path = await import('node:path');
@@ -297,8 +308,13 @@ export const createLiveWallet = async (config: LiveWalletConfig): Promise<LiveWa
         }
         // A failed or lost acknowledgement is ambiguous: the submit transport does not replay it.
         // Stated rate-limit waits are still recorded for subsequent requests.
-        const hash = await blockfrostSubmit(access, signedTxCbor);
-        if (hash !== expected) throw new Error(`Submit returned ${hash} for tx ${expected}`);
+        let hash: string;
+        try { hash = await blockfrostSubmit(access, signedTxCbor); }
+        catch (error) {
+            if (error instanceof BlockfrostSubmitError) throw new LiveWalletSubmitError(expected, error.status, error.retryAfterMs, error.rateLimitUnknown);
+            throw new LiveWalletSubmitError(expected);
+        }
+        if (hash !== expected) throw new LiveWalletSubmitError(expected);
         trackSubmitted(hash, signedTxCbor);
         return hash;
     };

@@ -4,7 +4,8 @@
  * remembered process-wide and never undercut, and a wait too long to sit out surfaces as
  * `RateLimitedError` instead of a retry.
  */
-import { fetchProviderJson, observedProviderHttpStatus, ProviderRequestOptions } from '../chain/transport/fetchProviderJson';
+import { fetchProviderJson, fetchRateLimitedResponse, observedProviderHttpStatus, ProviderRequestOptions } from '../chain/transport/fetchProviderJson';
+import { rateLimitWaitRemainingMs } from '../chain/transport/rateLimit';
 
 export type LiveNetwork = 'preview' | 'preprod' | 'mainnet';
 
@@ -17,14 +18,13 @@ export interface BlockfrostAccess {
 
 export const blockfrostBaseUrl = (network: LiveNetwork) => `https://cardano-${network}.blockfrost.io/api/v0`;
 
-const request = <T>(access: BlockfrostAccess, path: string, init: { method?: string; body?: Uint8Array; contentType?: string; singleDispatch?: boolean } = {}) =>
+const request = <T>(access: BlockfrostAccess, path: string, init: { method?: string; body?: Uint8Array; contentType?: string } = {}) =>
     fetchProviderJson<T>({
         provider: 'Blockfrost',
         url: `${blockfrostBaseUrl(access.network)}${path}`,
         method: init.method ?? 'GET',
         headers: { project_id: access.blockfrostApiKey, ...(init.contentType ? { 'Content-Type': init.contentType } : {}) },
         body: init.body,
-        ...(init.singleDispatch ? { maxRetries: 0, retryRateLimited: false } : {}),
         fetcher: access.fetchFn as ProviderRequestOptions['fetcher']
     });
 
@@ -40,13 +40,32 @@ export const blockfrostGet = async <T>(access: BlockfrostAccess, path: string): 
     }
 };
 
-/** POST a signed tx to `/tx/submit`; resolves to the tx hash, or throws with the node's reason. */
+/** Sanitized transport failure; provider text may contain the submitted transaction. */
+export class BlockfrostSubmitError extends Error {
+    constructor(public readonly status?: number, public readonly retryAfterMs?: number, public readonly rateLimitUnknown = false) {
+        super(status === undefined ? 'Submit failed' : `Submit failed: ${status}`);
+        this.name = 'BlockfrostSubmitError';
+    }
+}
+
+/** POST exactly once; never expose provider text, request bytes or the underlying error. */
 export const blockfrostSubmit = async (access: BlockfrostAccess, signedTxCbor: string): Promise<string> => {
+    let status: number | undefined;
     try {
-        return await request<string>(access, '/tx/submit', { method: 'POST', body: Buffer.from(signedTxCbor, 'hex'), contentType: 'application/cbor', singleDispatch: true });
+        const send = access.fetchFn ?? globalThis.fetch;
+        const observed = await fetchRateLimitedResponse({
+            rateLimitKey: 'Blockfrost', maxRateLimitWaitMs: 0, maxRps: 5, holdUnknown429: true,
+            dispatch: ({ redirect, signal }) => send(`${blockfrostBaseUrl(access.network)}/tx/submit`, {
+                method: 'POST', headers: { project_id: access.blockfrostApiKey, 'Content-Type': 'application/cbor' },
+                body: Buffer.from(signedTxCbor, 'hex'), redirect, signal
+            })
+        });
+        status = observed.response.status;
+        if (!observed.response.ok || !observed.body.ok || observed.body.parseError || typeof observed.body.parsed !== 'string') throw new Error();
+        return observed.body.parsed;
     } catch (error) {
-        const e = error as { status?: number; responseText?: string; blockfrostResponse?: { message?: string } };
-        if (e.status === undefined) throw error;
-        throw new Error(`Submit failed: ${e.status} ${e.blockfrostResponse?.message ?? e.responseText ?? ''}`.trim(), { cause: error });
+        const wait = rateLimitWaitRemainingMs('Blockfrost');
+        const unknown = error instanceof Error && error.name === 'UnknownRateLimitError';
+        throw new BlockfrostSubmitError(status ?? observedProviderHttpStatus(error), wait > 0 ? wait : undefined, unknown);
     }
 };
