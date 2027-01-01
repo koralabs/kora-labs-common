@@ -169,11 +169,17 @@ describe('statedWaitMs', () => {
         ] }, now, 200)).toBeNull();
     });
 
-    // Invariant: error reset hints apply beyond429, but an available success window is not exhaustion.
-    // Negative control: the429-only applicability and missing alias each fail an exact duration below.
-    it('honors error reset hints and their alias without inventing successful exhaustion', () => {
+    // A bare standard reset states a wait even on success; a reported available quota still does not.
+    // Requiring Remaining: 0 on every success drops the bare HTTP 200 case.
+    it('honors error resets and a standalone standard reset without inventing successful exhaustion', () => {
         expect(statedWaitMs(headers({ 'x-ratelimit-reset-after': '5' }), undefined, now, 503)).toBe(5000);
         expect(statedWaitMs(headers({ 'ratelimit-reset-after': '7' }), undefined, now, 429)).toBe(7000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 429)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 200)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 206)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-remaining': '0', 'ratelimit-reset': '2' }), undefined, now, 200)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-remaining': '5', 'ratelimit-reset': '2' }), undefined, now, 200)).toBeNull();
+        expect(statedWaitMs(headers({ 'x-ratelimit-reset': '2' }), undefined, now, 200)).toBeNull();
         expect(statedWaitMs(headers({ 'x-ratelimit-remaining': '5', 'x-ratelimit-reset-after': '120' }), undefined, now, 200)).toBeNull();
     });
 });
@@ -243,7 +249,8 @@ describe('shared raw Response transport', () => {
     it.each([
         [429, {}, { retry_after: 3600 }], [503, {}, { retry_after: 3600 }],
         [200, { 'Retry-After': '3600' }, { ok: true }],
-        [200, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '3600' }, { ok: true }]
+        [200, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '3600' }, { ok: true }],
+        [200, { 'RateLimit-Reset': '2' }, { ok: true }]
     ])('preserves a raw %s while recording its protocol hold', async (status, headers, payload) => {
         const key = `raw-${status}-${JSON.stringify(headers)}`;
         const response = new Response(JSON.stringify(payload), { status: status as number, headers: headers as HeadersInit });
