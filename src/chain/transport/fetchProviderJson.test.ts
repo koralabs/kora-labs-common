@@ -169,11 +169,17 @@ describe('statedWaitMs', () => {
         ] }, now, 200)).toBeNull();
     });
 
-    // Invariant: error reset hints apply beyond429, but an available success window is not exhaustion.
-    // Negative control: the429-only applicability and missing alias each fail an exact duration below.
-    it('honors error reset hints and their alias without inventing successful exhaustion', () => {
+    // A bare standard reset states a wait even on success; a reported available quota still does not.
+    // Requiring Remaining: 0 on every success drops the bare HTTP 200 case.
+    it('honors error resets and a standalone standard reset without inventing successful exhaustion', () => {
         expect(statedWaitMs(headers({ 'x-ratelimit-reset-after': '5' }), undefined, now, 503)).toBe(5000);
         expect(statedWaitMs(headers({ 'ratelimit-reset-after': '7' }), undefined, now, 429)).toBe(7000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 429)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 200)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-reset': '2' }), undefined, now, 206)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-remaining': '0', 'ratelimit-reset': '2' }), undefined, now, 200)).toBe(2000);
+        expect(statedWaitMs(headers({ 'ratelimit-remaining': '5', 'ratelimit-reset': '2' }), undefined, now, 200)).toBeNull();
+        expect(statedWaitMs(headers({ 'x-ratelimit-reset': '2' }), undefined, now, 200)).toBeNull();
         expect(statedWaitMs(headers({ 'x-ratelimit-remaining': '5', 'x-ratelimit-reset-after': '120' }), undefined, now, 200)).toBeNull();
     });
 });
@@ -243,7 +249,8 @@ describe('shared raw Response transport', () => {
     it.each([
         [429, {}, { retry_after: 3600 }], [503, {}, { retry_after: 3600 }],
         [200, { 'Retry-After': '3600' }, { ok: true }],
-        [200, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '3600' }, { ok: true }]
+        [200, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset-After': '3600' }, { ok: true }],
+        [200, { 'RateLimit-Reset': '2' }, { ok: true }]
     ])('preserves a raw %s while recording its protocol hold', async (status, headers, payload) => {
         const key = `raw-${status}-${JSON.stringify(headers)}`;
         const response = new Response(JSON.stringify(payload), { status: status as number, headers: headers as HeadersInit });
@@ -354,5 +361,70 @@ describe('shared raw Response transport', () => {
         responses[1](new Response('{}'));
         expect((await first).statedWait).toBe(true);
         expect((await second).statedWait).toBe(false);
+    });
+});
+
+// Invariant: replayPolicy 'never' dispatches once. Failure caught: an accepted submit sent again and then reported as
+// rejected (a wait of zero seconds is a stated wait too). Each case resends if the option is ignored.
+describe('replayPolicy never', () => {
+    const send = async (status: number, wait: string, key: string, extra: object = {}) => {
+        let calls = 0;
+        const fetcher = async () => {
+            calls++;
+            return calls === 1
+                ? jsonResponse(status, '', false, { 'retry-after': wait })
+                : jsonResponse(200, '"hash"');
+        };
+        const outcome = await fetchProviderJson<string>({
+            provider: 'Blockfrost', url: 'https://x', method: 'POST', maxRps: 1000, rateLimitKey: key, maxRetries: 0, fetcher, ...extra
+        }).then((value) => value, (error) => error);
+        return { calls, outcome };
+    };
+
+    it.each([[429, '0'], [503, '0'], [503, '1'], [425, '0']])('sends once after HTTP %i with Retry-After %s', async (status, wait) => {
+        const { calls, outcome } = await send(status, wait, `never-${status}-${wait}`, { replayPolicy: 'never' });
+        expect(calls).toBe(1);
+        expect(outcome).toBeInstanceOf(Error);
+        // Only a 429 says nothing was processed.
+        if (status === 429) expect(outcome).toBeInstanceOf(RateLimitedError);
+        else expect([outcome instanceof RateLimitedError, (outcome as { status?: number }).status]).toEqual([false, status]);
+    });
+
+    // A provider can lose an acknowledgement after dispatch. Removing the catch-path policy guard
+    // resends with the normal retry budget, even though no valid response was observed.
+    it('does not resend after a lost acknowledgement with a positive retry budget', async () => {
+        const fetcher = jest.fn(async () => { throw new Error('socket hang up'); });
+        await expect(fetchProviderJson({ provider: 'Blockfrost', url: 'https://x', method: 'POST',
+            rateLimitKey: 'never-lost-ack', replayPolicy: 'never', maxRetries: 1, retryBaseDelayMs: 0, fetcher
+        })).rejects.toThrow('socket hang up');
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    // Wrongly classifying a gateway 503 as a pre-dispatch 429 could release an accepted transaction.
+    // Removing the HTTP-status check misclassifies the first case; ignoring recorded waits sends the probe early.
+    it.each([
+        [503, '{"status_code":429,"error":"Too Many Requests"}', false],
+        [429, 'proxy rate limit', true]
+    ] as const)('retains HTTP %i outcome and its wait for later calls', async (status, body, isRateLimit) => {
+        const fetcher = jest.fn(async () => jsonResponse(status, body, false, { 'retry-after': '60' }));
+        const options = { provider: 'Blockfrost', url: 'https://x', rateLimitKey: `never-http-${status}`, maxRateLimitWaitMs: 0,
+            fetcher } as const;
+        const outcome = await fetchProviderJson({ ...options, method: 'POST', replayPolicy: 'never' }).catch((error: unknown) => error);
+        expect(outcome instanceof RateLimitedError).toBe(isRateLimit);
+        if (!isRateLimit) expect(outcome).toMatchObject({ httpStatus: 503, status: 429 });
+        await expect(fetchProviderJson({ ...options, method: 'GET' })).rejects.toBeInstanceOf(RateLimitedError);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('is what stops the resend: maxRetries 0 alone sends the request again', async () => {
+        expect(await send(503, '0', 'replayed')).toEqual({ calls: 2, outcome: 'hash' });
+    });
+
+    it('refuses an option or policy it does not implement, before sending anything', async () => {
+        for (const extra of [{ retryPolicy: 'never' }, { replayPolicy: 'once' }]) {
+            const { calls, outcome } = await send(503, '0', 'unknown-option', extra);
+            expect(calls).toBe(0);
+            expect((outcome as Error).message).toMatch(/unknown (option retryPolicy|replayPolicy once)/);
+        }
     });
 });

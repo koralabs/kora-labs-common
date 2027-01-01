@@ -75,13 +75,17 @@ const bodyWaitMs = (body: unknown): number | null => {
  */
 export const statedWaitMs = (headers: HeaderReader | undefined, body: unknown, now = Date.now(), status?: number): number | null => {
     const header = (name: string) => headers?.get(name) ?? null;
-    const exhausted = status === 429 || header('x-ratelimit-remaining')?.trim() === '0' || header('ratelimit-remaining')?.trim() === '0';
+    const remaining = header('ratelimit-remaining');
+    const legacyRemaining = header('x-ratelimit-remaining');
+    const exhausted = status === 429 || remaining?.trim() === '0' || legacyRemaining?.trim() === '0';
     const resetApplies = status === undefined || status < 200 || status >= 300 || exhausted;
+    // Demeter can state a wait with only the standard reset field on a successful response.
+    const standardResetApplies = resetApplies || (remaining === null && legacyRemaining === null);
     const candidates = [
         parseRetryAfter(header('retry-after'), now),
         !resetApplies || parseSeconds(header('x-ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('x-ratelimit-reset-after'))!),
         !resetApplies || parseSeconds(header('ratelimit-reset-after')) === null ? null : toMs(parseSeconds(header('ratelimit-reset-after'))!),
-        !resetApplies || parseSeconds(header('ratelimit-reset')) === null ? null : toMs(parseSeconds(header('ratelimit-reset'))!),
+        !standardResetApplies || parseSeconds(header('ratelimit-reset')) === null ? null : toMs(parseSeconds(header('ratelimit-reset'))!),
         exhausted ? parseReset(header('x-ratelimit-reset'), now) : null,
         bodyWaitMs(body)
     ].filter((ms): ms is number => ms !== null);
